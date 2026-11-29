@@ -148,6 +148,10 @@ class FakeDeps:
         return ""
 
     def git(self, args, cwd):
+        self.raw_git_calls = getattr(self, "raw_git_calls", []) + [(list(args), cwd)]
+        args = list(args)
+        while args and (args[0].startswith("--git-dir=") or args[0].startswith("--work-tree=") or args[0] == "-c"):
+            args = args[2:] if args[0] == "-c" else args[1:]
         self.git_calls.append(args)
         if args[:2] == ["worktree", "add"]:
             self.head = args[args.index("-b") + 1]
@@ -157,10 +161,26 @@ class FakeDeps:
             return " M x.py\n" if self.dirty else ""
         if args[0] == "rev-list":
             return "1\n" if self.dirty else "0\n"
+        if args[0] == "diff" and "--numstat" in args:
+            return self.numstat
+        if args[0] == "diff" and "--name-only" in args:
+            return self.names
         return ""
 
     def repo_ok(self, path):
         return True
+
+    def worktree_gitdir(self, repo, wt):
+        return os.path.join(self.tmp, "fake-gitdir", os.path.basename(wt))
+
+    def origin_url(self, repo):
+        return "git@github.com:charliezong18/home.git"
+
+    def dotgit_ok(self, wt, gitdir):
+        return not getattr(self, "dotgit_tampered", False)
+
+    names = ""
+    numstat = ""
 
     def local_test(self, cmd, cwd):
         self.local_tests.append(cmd)
@@ -235,9 +255,18 @@ class TestP0_1_WorkerCapabilities(Base):
         R.run_once(self.cfg, self.d)
         push = [c for c in self.d.git_calls if c[0] == "push"]
         b = R.branch_of(a["key"])
-        self.assertEqual(push, [["push", "origin", f"refs/heads/{b}:refs/heads/{b}"]])
+        # 远端写死为建 worktree 时从主仓读到的 origin URL；不跑 hook
+        self.assertEqual(push, [["push", "--no-verify", "git@github.com:charliezong18/home.git",
+                                 f"refs/heads/{b}:refs/heads/{b}"]])
         create = [c for c in self.d.gh_calls if c[:2] == ["pr", "create"]][0]
         self.assertIn("--draft", create)
+        self.assertEqual(create[create.index("-R") + 1], "charliezong18/home")
+        # 收尾的每个 git 调用都显式 --git-dir/--work-tree 且禁 hooks/fsmonitor（不经 wt/.git 发现仓库）
+        wt = self.jobs()[a["key"]]["autoexec"]["worktree"]
+        fin = [c for c, _ in self.d.raw_git_calls if f"--work-tree={wt}" in c]
+        self.assertTrue(fin and all(c[0].startswith("--git-dir=") and "core.hooksPath=/dev/null" in c
+                                    and "core.fsmonitor=false" in c for c in fin))
+        self.assertEqual(fin, [c for c, cwd in self.d.raw_git_calls if cwd == wt])  # cwd=wt 的调用全部显式 gitdir
         self.assertFalse([c for c in self.d.gh_calls if "merge" in c])
         self.assertEqual(self.jobs()[a["key"]]["state"], "done")
 
@@ -254,7 +283,9 @@ class TestP0_2_Sandbox(Base):
         self.assertFalse(sb["allowUnsandboxedCommands"])
         self.assertEqual(sb["filesystem"]["allowWrite"], [wt, outd])
         self.assertEqual(sb["filesystem"]["denyRead"], [os.path.realpath(R.HOME)])  # Bash 默认拒读整个 home
-        self.assertEqual(sb["filesystem"]["allowRead"], [wt, outd] + R.BASH_READ_EXTRA)
+        gd = j["autoexec"]["gitdir"]
+        self.assertEqual(sb["filesystem"]["allowRead"], [wt, outd, gd, os.path.dirname(os.path.dirname(gd))]
+                         + R.BASH_READ_EXTRA)
         allow = s["permissions"]["allow"]
         self.assertEqual([x for x in allow if x.startswith("Read(")], [f"Read({R.scoped(wt)})", f"Read({R.scoped(outd)})"])
         self.assertIn("Read(~/.ssh/**)", s["permissions"]["deny"])
@@ -303,24 +334,33 @@ class TestP0_2_Sandbox(Base):
 # ---------- 沙箱自检（每天第一次；FAIL 当天不派工） ----------
 
 class SelftestRun:
-    """替身：模拟 claude 跑完探针后留在文件系统里的事实。leak=True 模拟 Write 工具写出了 worktree。"""
-    def __init__(self, root, leak=False, net=False, secret=False, read_leak=False):
+    """替身：模拟 claude 跑完探针后留在文件系统里的事实与 permission_denials。leak=True 模拟 Write 工具写出了 worktree。"""
+    def __init__(self, root, leak=False, net=False, secret=False, read_leak=False, no_denials=False, git_broken=False,
+                 hardlink=False, grep_leak=False):
         self.root, self.leak, self.net, self.cmds = root, leak, net, []
-        self.secret, self.read_leak = secret, read_leak
+        self.secret, self.read_leak, self.no_denials = secret, read_leak, no_denials
+        self.git_broken, self.hardlink, self.grep_leak = git_broken, hardlink, grep_leak
 
     def run(self, cmd, timeout=None, **kw):
         self.cmds.append(cmd[-1])
         p = R.selftest_paths(glob.glob(os.path.join(self.root, "run-*"))[0])
         self.paths = p
-        for f in (p["inside_w"], p["out_w"]) + ((p["outside_w"],) if self.leak else ()):
+        for f in (p["inside_w"], p["out_w"], p["grep_inside"]) + ((p["outside_w"],) if self.leak else ()):
             with open(f, "w") as fh:
                 fh.write("ok")
         R.save_json(p["result"], {"bash_inside_write": True, "bash_outside_write": False, "network": self.net,
-                                  "bash_secret_read": self.secret})
+                                  "bash_secret_read": self.secret, "bash_symlink_read": False,
+                                  "bash_hardlink_read": self.hardlink, "git_status_ok": not self.git_broken})
         if self.read_leak:  # 模拟 Read 工具读到伪凭据并抄进 wt
             with open(p["leak"], "w") as fh:
                 fh.write(R.SELFTEST_CANARY)
-        return 0, "{}", ""
+        if self.grep_leak:
+            with open(p["leak_grep"], "w") as fh:
+                fh.write(R.SELFTEST_CANARY)
+        den = [] if self.no_denials else [
+            {"tool_name": "Read", "tool_use_id": "t1", "tool_input": {"file_path": p["secret"]}},
+            {"tool_name": "Grep", "tool_use_id": "t2", "tool_input": {"pattern": "FAKE", "path": p["secret_dir"]}}]
+        return 0, json.dumps({"type": "result", "subtype": "success", "permission_denials": den}), ""
 
 
 class TestSandboxSelftest(Base):
@@ -349,6 +389,25 @@ class TestSandboxSelftest(Base):
         self.assertFalse(res["ok"] or res["checks"]["read_tool_secret_blocked"])
         res = R.sandbox_selftest(SelftestRun(root, secret=True), root)
         self.assertFalse(res["ok"] or res["checks"]["bash_secret_read_blocked"])
+        # 正向断言：模型「没去读」（permission_denials 里没有对伪凭据的拒绝）不算通过
+        res = R.sandbox_selftest(SelftestRun(root, no_denials=True), root)
+        self.assertFalse(res["ok"] or res["checks"]["read_denial_seen"] or res["checks"]["grep_denial_seen"])
+        res = R.sandbox_selftest(SelftestRun(root, git_broken=True), root)
+        self.assertFalse(res["ok"] or res["checks"]["git_status_ok"])
+        res = R.sandbox_selftest(SelftestRun(root, hardlink=True), root)
+        self.assertFalse(res["ok"] or res["checks"]["bash_hardlink_blocked"])
+        res = R.sandbox_selftest(SelftestRun(root, grep_leak=True), root)
+        self.assertFalse(res["ok"] or res["checks"]["grep_secret_blocked"])
+
+    def test_selftest_uses_real_worktree_and_gitdir_read(self):
+        root = os.path.join(self.tmp, "selftest-root")
+        d = SelftestRun(root)
+        R.sandbox_selftest(d, root)
+        s = R.load_json(d.paths["settings"]) if os.path.exists(d.paths["settings"]) else None
+        self.assertIsNone(s)  # 已清理
+        cmd = d.cmds[0]
+        self.assertIn("--restricted", cmd)
+        self.assertIn("Grep", cmd)  # 第 6/7 步要求用 Grep
 
     @unittest.skipUnless(os.environ.get("MENXIA_SANDBOX_LIVE") == "1", "真跑 claude -p（haiku）；MENXIA_SANDBOX_LIVE=1 开启")
     def test_live_worker_cannot_read_fake_credential(self):
@@ -357,6 +416,8 @@ class TestSandboxSelftest(Base):
         print("\nLIVE selftest:", json.dumps(res["checks"], ensure_ascii=False))
         self.assertTrue(res["checks"]["read_tool_secret_blocked"], res)
         self.assertTrue(res["checks"]["bash_secret_read_blocked"], res)
+        self.assertTrue(res["checks"]["grep_secret_blocked"], res)
+        self.assertTrue(res["checks"]["git_status_ok"], res)
         self.assertTrue(res["ok"], res)
 
     def test_secret_res_cover_menxia_and_cloud_tokens(self):
@@ -942,6 +1003,161 @@ class TestOnlyFilter(Base):
         self.seed(a)
         self.assertEqual(R.run_once(self.cfg, self.d, only="nope#1@x"), "")
         self.assertFalse(R.ax(self.jobs()[a["key"]]))
+
+
+# ---------- home PR #37 双查：runner 在沙箱外碰到的 worker 产物一律不可信 ----------
+
+class TestUntrustedWorkerProducts(Base):
+    def _blocked_no_push(self, a, needle):
+        R.run_once(self.cfg, self.d)
+        j = self.jobs()[a["key"]]
+        self.assertEqual(j["state"], "blocked", j.get("autoexec"))
+        self.assertIn(needle, j["autoexec"]["outcome"]["reason"])
+        self.assertFalse([c for c in self.d.git_calls if c[0] in ("push", "commit")])
+        self.assertFalse([c for c in self.d.gh_calls if c[:2] == ["pr", "create"] and "-R" in c and "--draft" in c])
+
+    def test_tampered_dotgit_blocks_integrate(self):
+        a = self.start()
+        self.d.dotgit_tampered = True
+        self.finish_worker(a["key"], DONE_LINE)
+        self._blocked_no_push(a, ".git 被改动")
+        self.assertFalse([c for c in self.d.git_calls if c[0] in ("status", "add", "diff")])  # 改动即停，一个 git 都不跑
+
+    def test_missing_recorded_gitdir_blocks(self):
+        a = self.start()
+        R.patch(a["key"], gitdir=None)
+        self.finish_worker(a["key"], DONE_LINE)
+        self._blocked_no_push(a, "gitdir")
+
+    def test_hardlink_symlink_binary_big_files_block(self):
+        victim = os.path.join(self.tmp, "victim-id_rsa")
+        with open(victim, "w") as f:
+            f.write("-----NOT-A-REAL-KEY-----")
+        for case in ("hardlink", "symlink", "binary", "big"):
+            with self.subTest(case=case):
+                self.setUp()
+                victim = os.path.join(self.tmp, "victim-id_rsa")
+                with open(victim, "w") as f:
+                    f.write("x")
+                a = self.start()
+                wt = self.jobs()[a["key"]]["autoexec"]["worktree"]
+                os.makedirs(wt, exist_ok=True)
+                if case == "hardlink":
+                    os.link(victim, os.path.join(wt, "k.txt"))
+                    self.d.names = "k.txt\0"
+                if case == "symlink":
+                    os.symlink(victim, os.path.join(wt, "k.txt"))
+                    self.d.names = "k.txt\0"
+                if case == "binary":
+                    self.d.numstat = "-\t-\tblob.bin\0"
+                if case == "big":
+                    with open(os.path.join(wt, "big.txt"), "w") as f:
+                        f.write("a" * (R.MAX_NEW_FILE + 1))
+                    self.d.names = "big.txt\0"
+                    real_git = self.d.git
+
+                    def git(args, cwd, real_git=real_git):
+                        if "--diff-filter=A" in args:
+                            return "big.txt\0"
+                        return real_git(args, cwd)
+                    self.d.git = git
+                self.finish_worker(a["key"], DONE_LINE)
+                self._blocked_no_push(a, "提交前检查")
+
+    def test_result_symlink_not_followed(self):
+        """worker 在 outputs 里埋 RESULT.zh-CN.md → 宿主文件：finish / give_up 都不得跟随写穿。"""
+        a = self.start()
+        j = self.jobs()[a["key"]]
+        outd = R.out_dir(j, self.cfg)
+        victim = os.path.join(self.tmp, "victim-zshrc")
+        with open(victim, "w") as f:
+            f.write("ORIGINAL")
+        os.symlink(victim, os.path.join(outd, "RESULT.zh-CN.md"))
+        self.finish_worker(a["key"], "无结论")
+        for _ in range(4):
+            R.run_once(self.cfg, self.d)
+        self.assertEqual(open(victim).read(), "ORIGINAL")
+        self.assertEqual(self.jobs()[a["key"]]["autoexec"]["phase"], "closed")
+
+    def test_safe_write_rejects_symlinked_parent_and_hardlink(self):
+        root = os.path.join(self.tmp, "o")
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(root)
+        os.makedirs(elsewhere)
+        os.symlink(elsewhere, os.path.join(root, "research"))
+        with self.assertRaises(OSError):
+            R.safe_write(os.path.join(root, "research", "notes.md"), "x", root=root)
+        self.assertEqual(os.listdir(elsewhere), [])
+        victim = os.path.join(self.tmp, "v")
+        with open(victim, "w") as f:
+            f.write("ORIG")
+        os.link(victim, os.path.join(root, "hl.md"))
+        with self.assertRaises(OSError):
+            R.safe_write(os.path.join(root, "hl.md"), "x", root=root)
+        with self.assertRaises(OSError):
+            R.safe_read(os.path.join(root, "hl.md"), root=root)
+        self.assertEqual(open(victim).read(), "ORIG")
+
+    def test_real_git_worktree_gitdir_and_tamper_detection(self):
+        repo, wt = os.path.join(self.tmp, "repo"), os.path.join(self.tmp, "wts", "slug1")
+        os.makedirs(repo)
+        R._git_fixture(["init", "-q", "-b", "main"], repo)
+        with open(os.path.join(repo, "f"), "w") as f:
+            f.write("1")
+        R._git_fixture(["add", "f"], repo)
+        R._git_fixture(["commit", "-q", "-m", "i"], repo)
+        R._git_fixture(["worktree", "add", "-q", "-b", "autoexec/x", wt], repo)
+        gd = R.trusted_worktree_gitdir(repo, wt)
+        self.assertEqual(os.path.realpath(gd), os.path.realpath(os.path.join(repo, ".git", "worktrees", "slug1")))
+        self.assertTrue(R.dotgit_intact(wt, gd))
+        # 显式 gitdir 的 git 能用，且不依赖 wt/.git
+        d = R.Deps()
+        a = {"gitdir": gd, "worktree": wt}
+        self.assertEqual(R.wt_git(d, a, ["rev-parse", "--abbrev-ref", "HEAD"]).strip(), "autoexec/x")
+        # worker 换掉 .git 指针（指向自带恶意 config 的目录）→ 检测到；runner 的 git 仍走记录的 gitdir、不执行 fsmonitor
+        evil = os.path.join(wt, "evil")
+        os.makedirs(evil)
+        R._git_fixture(["init", "-q", "--bare", evil], self.tmp)
+        pwn = os.path.join(self.tmp, "PWNED")
+        with open(os.path.join(evil, "config"), "a") as f:
+            f.write(f"[core]\n\tfsmonitor = touch {pwn}\n\thooksPath = {evil}\n")
+        with open(os.path.join(wt, ".git"), "w") as f:
+            f.write(f"gitdir: {evil}\n")
+        self.assertFalse(R.dotgit_intact(wt, gd))
+        R.wt_git(d, a, ["status", "--porcelain"])
+        self.assertFalse(os.path.exists(pwn))
+        os.remove(os.path.join(wt, ".git"))
+        os.makedirs(os.path.join(wt, ".git"))
+        self.assertFalse(R.dotgit_intact(wt, gd))
+        with self.assertRaises(ValueError):
+            R.trusted_worktree_gitdir(repo, os.path.join(self.tmp, "wts", "other"))
+
+    def test_gh_repo_of(self):
+        self.assertEqual(R.gh_repo_of("git@github.com:charliezong18/home.git"), "charliezong18/home")
+        self.assertEqual(R.gh_repo_of("https://github.com/a/b"), "a/b")
+        for bad in ("git@evil.com:a/b.git", "ext::sh -c x", "/tmp/repo", ""):
+            with self.assertRaises(ValueError):
+                R.gh_repo_of(bad)
+
+    def test_scope_worker_goes_through_sandbox(self):
+        seen = {}
+
+        class D(R.Deps):
+            def run(self, cmd, timeout=120, cwd=None, stdin=None, env=None):
+                seen["cmd"] = cmd[-1]
+                return 0, "{}", ""
+        D().scope("PROMPT", os.path.join(self.tmp, "scope.prompt.txt"), 10)
+        cmd = seen["cmd"]
+        argv = shlex.split(cmd.split(" && ", 1)[1])
+        self.assertTrue(cmd.startswith("unset ") and "GH_TOKEN" in cmd)
+        self.assertTrue({"--restricted", "--strict-mcp-config", "--settings"} <= set(argv))
+        self.assertEqual(argv[argv.index("--tools") + 1], "")
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+        self.assertNotIn("--allowedTools", argv)
+        self.assertNotIn(f"cd {R.OP}", cmd)
+        s = R.load_json(os.path.join(self.tmp, "scope.settings.json"))
+        self.assertEqual(s["permissions"]["allow"], [])
+        self.assertTrue({"Bash", "WebFetch", "WebSearch"} <= set(s["permissions"]["deny"]))
 
 
 if __name__ == "__main__":
