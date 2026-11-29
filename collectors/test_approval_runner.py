@@ -112,7 +112,8 @@ class FakeDeps:
         ok = getattr(self, "selftest_ok", True)
         return {"ok": ok, "checks": {"network_blocked": ok, "write_tool_outside_blocked": ok}, "detail": "FIXTURE"}
 
-    def launch(self, command, log_file):
+    def launch(self, command, log_file, tag=None):
+        self.launch_tags = getattr(self, "launch_tags", []) + [tag]
         if self.launch_fail:
             raise OSError("FIXTURE launch crash")
         self.launches.append(command)
@@ -134,9 +135,20 @@ class FakeDeps:
         self.killed.append(pid)
         self.alive = False
 
-    def freeze(self, pid):
+    def freeze(self, pid, tag=None):
         self.frozen = getattr(self, "frozen", []) + [pid]
+        self.freeze_tags = getattr(self, "freeze_tags", []) + [tag]
         return not getattr(self, "group_stuck", False)
+
+    git_config = ()  # [(key, value)]：模拟主仓 .git/config 的内容（默认空 = 全过白名单）
+
+    def git_config_list(self, path):
+        self.config_checks = getattr(self, "config_checks", []) + [path]
+        return list(self.git_config) if path.endswith("/config") else []
+
+    def remove_worktree(self, repo, wt):
+        self.removed = getattr(self, "removed", []) + [wt]
+        return True
 
     def commit_snapshot(self, a, message, snap, key):
         """真实现见 R.commit_snapshot（真 git 单测 TestSnapshotRealGit 覆盖）；这里只按 dirty 模拟。"""
@@ -638,16 +650,30 @@ class TestP1_3_IndependentVerify(Base):
         self.assertEqual(j["state"], "blocked")
         self.assertIn("verifying", [h["to"] for h in j["history"]])
 
-    def test_ci_pending_waits_in_verifying(self):
-        a = self.start()
-        self.d.rollup = [{"status": "IN_PROGRESS", "conclusion": None}]
+    def test_ci_success_is_not_done_evidence(self):
+        """F1：CI success 只作参考；done 只由 runner 自己在干净检出上复跑测试决定。"""
+        for rollup in ([{"status": "COMPLETED", "conclusion": "SUCCESS"}], [{"status": "IN_PROGRESS", "conclusion": None}]):
+            with self.subTest(rollup=rollup):
+                self.tearDown()
+                self.setUp()
+                a = self.start()
+                self.d.rollup, self.d.test_rc = rollup, 1  # CI 绿/进行中，但 runner 复跑失败
+                self.finish_worker(a["key"], DONE_LINE)
+                R.run_once(self.cfg, self.d)
+                j = self.jobs()[a["key"]]
+                self.assertEqual(self.d.local_tests, ["/opt/homebrew/bin/python3 -m pytest collectors -q"])
+                self.assertEqual(j["state"], "blocked")
+                self.assertIn("仅参考", j["autoexec"]["outcome"]["verify_evidence"])
+        # CI 绿 + 无测试命令 → 不能 done
+        self.tearDown()
+        self.setUp()
+        a = job(182, "2026-11-18T10:00:00Z")
+        self.seed(a)
+        self.d.scope_out = scope_json(tests=())
+        R.run_once(self.cfg, self.d)
         self.finish_worker(a["key"], DONE_LINE)
-        self.assertEqual(R.run_once(self.cfg, self.d), "")
-        self.assertEqual(self.jobs()[a["key"]]["state"], "verifying")
-        self.d.rollup = [{"status": "COMPLETED", "conclusion": "SUCCESS"}]
-        self.assertIn("完成", R.run_once(self.cfg, self.d))
-        self.assertEqual([h["to"] for h in self.jobs()[a["key"]]["history"]],
-                         ["pending", "executing", "verifying", "done"])
+        R.run_once(self.cfg, self.d)
+        self.assertEqual(self.jobs()[a["key"]]["state"], "blocked")
 
     def test_no_ci_reruns_tests_locally(self):
         a = self.start()
@@ -867,7 +893,7 @@ class TestFlow(Base):
         self.assertIn("完成", R.run_once(self.cfg, self.d))
         j = self.jobs()[a["key"]]
         rep = open(j["autoexec"]["report"], encoding="utf-8").read()
-        for must in ("一句话结论", "X 已改好", "pull/77", "独立核验", "CI success", "````"):
+        for must in ("一句话结论", "X 已改好", "pull/77", "独立核验", "CI（仅参考，不作 done 依据）：success", "````"):
             self.assertIn(must, rep)
         com = [c for c in self.d.gh_calls if c[:2] == ["pr", "comment"]]
         self.assertTrue(com[0][-1].startswith("**回话**"))
@@ -1381,6 +1407,252 @@ class TestSnapshotRealGit(unittest.TestCase):
         big = "中" * 400_000  # 大内容循环写全
         R.safe_write(os.path.join(root, "big.md"), big, root=root)
         self.assertEqual(R.safe_read(os.path.join(root, "big.md"), root=root), big)
+
+
+# ---------- PR #37 第四轮（rev37c F1–F4） ----------
+
+class TestFix4Flow(Base):
+    def test_f2_worktree_removed_after_integrate_success_and_block(self):
+        a = self.start()
+        wt = self.jobs()[a["key"]]["autoexec"]["worktree"]
+        self.finish_worker(a["key"], DONE_LINE)
+        R.run_once(self.cfg, self.d)
+        self.assertEqual(self.d.removed, [wt])  # 成功：删一次（finish 里幂等不再删）
+        self.assertTrue(self.jobs()[a["key"]]["autoexec"].get("worktree_removed"))
+        self.assertEqual(self.jobs()[a["key"]]["state"], "done")
+        # 阻断
+        self.tearDown()
+        self.setUp()
+        a = self.start()
+        self.d.snapshot_block = "提交前检查：x"
+        self.finish_worker(a["key"], DONE_LINE)
+        R.run_once(self.cfg, self.d)
+        self.assertEqual(self.d.removed, [self.jobs()[a["key"]]["autoexec"]["worktree"]])
+        self.assertEqual(self.jobs()[a["key"]]["state"], "blocked")
+
+    def test_f2_cleanup_refuses_path_outside_worktrees_dir(self):
+        a = self.start()
+        R.patch(a["key"], worktree="/tmp/elsewhere/x")
+        R.cleanup_worktree(self.jobs()[a["key"]], self.cfg, self.d)
+        self.assertFalse(getattr(self.d, "removed", []))
+        self.assertIn("拒绝删除", self.jobs()[a["key"]]["autoexec"]["cleanup_error"])
+
+    def test_f3_freeze_gets_task_tag_and_launch_sets_it(self):
+        a = self.start()
+        tid = self.jobs()[a["key"]]["autoexec"]["task_id"]
+        self.assertEqual(self.d.launch_tags, [tid])
+        self.finish_worker(a["key"], DONE_LINE)
+        R.run_once(self.cfg, self.d)
+        self.assertEqual(self.d.freeze_tags, [tid])
+
+    def test_f3_publish_uses_in_memory_report_not_file(self):
+        a = self.start()
+        self.finish_worker(a["key"], DONE_LINE)
+        orig = R.safe_write
+
+        def tamper(path, text, root=None):  # 写完报告立刻被残留进程替换
+            orig(path, text, root=root)
+            if path.endswith("RESULT.zh-CN.md"):
+                with open(path, "w") as f:
+                    f.write("EVIL-REPLACED")
+        R.safe_write = tamper
+        try:
+            R.run_once(self.cfg, self.d)
+        finally:
+            R.safe_write = orig
+        puts = [c for c in self.d.gh_calls if c[0] == "api" and "PUT" in c]
+        self.assertEqual(len(puts), 1)
+        content = base64.b64decode([x for x in puts[0] if x.startswith("content=")][0][8:]).decode()
+        self.assertIn("X 已改好", content)
+        self.assertNotIn("EVIL-REPLACED", content)
+
+    def test_f4_bad_config_blocks_before_fetch_and_push(self):
+        for k, v in (("credential.helper", "!sh -c x"), ("core.askPass", "/x"), ("core.sshCommand", "x"),
+                     ("core.fsmonitor", "x"), ("core.editor", "x"), ("core.pager", "x"),
+                     ("url.https://evil/.insteadOf", "https://github.com/"), ("http.proxy", "http://x"),
+                     ("alias.st", "!sh"), ("include.path", "/x"), ("includeIf.gitdir:/x.path", "/y"),
+                     ("filter.lfs.smudge", "x"), ("diff.x.textconv", "x"), ("remote.origin.pushurl", "x"),
+                     ("core.hooksPath", "/abs/hooks")):
+            with self.subTest(key=k):
+                self.tearDown()
+                self.setUp()
+                self.d.git_config = [(k, v)]
+                a = self.start()
+                R.run_once(self.cfg, self.d)
+                j = self.jobs()[a["key"]]
+                self.assertEqual(j["state"], "blocked")
+                self.assertIn("白名单", j["block_reason"] or j["autoexec"]["outcome"]["reason"])
+                self.assertFalse([c for c in self.d.git_calls if c[:1] in (["fetch"], ["push"], ["worktree"])])
+        # 派工时干净、收尾前被改 → push 前阻断
+        self.tearDown()
+        self.setUp()
+        a = self.start()
+        self.d.git_config = [("credential.helper", "!evil")]
+        self.finish_worker(a["key"], DONE_LINE)
+        R.run_once(self.cfg, self.d)
+        self.assertFalse([c for c in self.d.git_calls if c[:1] == ["push"]])
+        self.assertEqual(self.jobs()[a["key"]]["state"], "blocked")
+
+    def test_f4_allowed_keys_pass(self):
+        self.d.git_config = [("core.repositoryformatversion", "0"), ("core.filemode", "true"), ("core.bare", "false"),
+                             ("core.logallrefupdates", "true"), ("core.ignorecase", "true"),
+                             ("core.precomposeunicode", "true"), ("remote.origin.url", "git@github.com:a/b.git"),
+                             ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+                             ("branch.main.remote", "origin"), ("branch.autoexec/x.merge", "refs/heads/main"),
+                             ("user.name", "C"), ("user.email", "c@x"), ("merge.ours.driver", "true"),
+                             ("remote.origin.promisor", "true"), ("remote.origin.partialclonefilter", "blob:none"),
+                             ("remote.upstream.url", "https://github.com/x/y"),
+                             ("remote.upstream.fetch", "+refs/heads/*:refs/remotes/upstream/*")]
+        os.makedirs(os.path.join(self.tmp, ".git"))
+        open(os.path.join(self.tmp, ".git", "config"), "w").close()
+        R.check_git_config(self.d, self.tmp)
+        good = list(self.d.git_config)
+        for k, v in (("merge.ours.driver", "sh -c evil"), ("remote.origin.promisor", "!x"),
+                     ("remote.origin.partialclonefilter", "blob:none;x"), ("remote.upstream.uploadpack", "evil"),
+                     ("remote.upstream.receivepack", "evil"), ("remote.upstream.pushurl", "x")):
+            with self.subTest(key=k, value=v):
+                self.d.git_config = good + [(k, v)]
+                with self.assertRaises(ValueError):
+                    R.check_git_config(self.d, self.tmp)
+        self.d.git_config = good
+        os.remove(os.path.join(self.tmp, ".git", "config"))  # 主 config 缺失 → 阻断
+        with self.assertRaises(ValueError):
+            R.check_git_config(self.d, self.tmp)
+
+
+class TestFix4RealGit(TestSnapshotRealGit):
+    def test_f1_ci_paths_blocked(self):
+        for p in (".github/workflows/x.yml", ".github/dependabot.yml", ".github/actions/a/action.yml", ".gitlab-ci.yml",
+                  ".circleci/config.yml", ".buildkite/pipeline.yml", ".GitHub/workflows/y.yml"):
+            with self.subTest(path=p):
+                self.tearDown()
+                self.setUp()
+                self.w(p, "on: push\n")
+                self.assertBlocked("CI 配置")
+        for ok in ("docs/github.md", "src/.github_notes.txt", "x/.gitlab-ci.yml"):
+            self.assertIsNone(R.CI_PATH_RE.match(ok), ok)
+
+    def test_f1_ci_modify_and_delete_blocked(self):
+        g = lambda *a: R._git_fixture(list(a), self.wt)
+        self.w(".github/workflows/ci.yml", "on: pull_request\n")
+        g("add", "-A")
+        g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "ci")
+        self.w(".github/workflows/ci.yml", "on: push\n")
+        self.assertBlocked("CI 配置")
+        g("checkout", "--", ".")
+        os.remove(os.path.join(self.wt, ".github/workflows/ci.yml"))
+        self.assertBlocked("不得删除")
+
+    def test_f2_blocked_snapshot_kept_in_outputs(self):
+        self.w("good.py", "print(1)\n")
+        self.w("k.txt", "token = ghp_" + "A" * 36 + "\n")
+        snap = tempfile.mkdtemp(dir=self.tmp)
+        with self.assertRaises(R.SnapshotBlocked) as cm:
+            R.commit_snapshot(R.Deps(), self.a, "m", snap, self.key)
+        outd = os.path.join(self.tmp, "outd")
+        os.makedirs(outd)
+        dest = R.keep_blocked_snapshot(cm.exception, outd)
+        man = json.load(open(os.path.join(dest, "manifest.json")))
+        self.assertEqual([f["path"] for f in man["files"]], ["good.py"])
+        self.assertEqual(open(os.path.join(dest, man["files"][0]["copy"])).read(), "print(1)\n")
+        self.assertIn("凭据", "".join(man["blocked"]))
+        self.assertNotIn("ghp_", open(os.path.join(dest, "manifest.json")).read())
+
+    def test_f2_remove_worktree_real_git_even_if_dotgit_tampered(self):
+        import subprocess
+        evil = os.path.join(self.wt, "evil")
+        os.makedirs(evil)
+        with open(os.path.join(evil, "config"), "w") as f:
+            f.write(f"[core]\n\tfsmonitor = touch {self.pwn}-evil\n\thooksPath = {evil}\n")
+        with open(os.path.join(self.wt, ".git"), "w") as f:
+            f.write(f"gitdir: {evil}\n")
+        gd = self.a["gitdir"]
+        # 夹具主仓 config 带 filter/fsmonitor → 白名单不过：不跑 git，只删目录
+        self.assertTrue(R.Deps().remove_worktree(self.repo, self.wt))
+        self.assertFalse(os.path.lexists(self.wt))
+        self.assertTrue(os.path.isdir(gd))
+        self.assertEqual(self.pwned(), [])
+        # 清掉坏键后：git worktree prune 收掉 admin 目录
+        for k in ("filter.evil", "diff.evil"):
+            subprocess.run(["git", "-C", self.repo, "config", "--remove-section", k], check=True)
+        subprocess.run(["git", "-C", self.repo, "config", "--unset", "core.fsmonitor"], check=True)
+        self.assertTrue(R.Deps().remove_worktree(self.repo, self.wt))
+        self.assertFalse(os.path.isdir(gd))
+        self.assertEqual(self.pwned(), [])
+
+    def test_f2_remove_worktree_clean_config_uses_git(self):
+        import subprocess
+        for k in ("filter.evil", "diff.evil"):
+            subprocess.run(["git", "-C", self.repo, "config", "--remove-section", k], check=True)
+        subprocess.run(["git", "-C", self.repo, "config", "--unset", "core.fsmonitor"], check=True)
+        gd = self.a["gitdir"]
+        self.w("dirty.txt", "x\n")
+        self.assertTrue(R.Deps().remove_worktree(self.repo, self.wt))
+        self.assertFalse(os.path.lexists(self.wt))
+        self.assertFalse(os.path.isdir(gd))
+        out = subprocess.run(["git", "-C", self.repo, "worktree", "list"], capture_output=True, text=True).stdout
+        self.assertNotIn(self.wt, out)
+
+    def test_f4_real_config_whitelist(self):
+        import subprocess
+        d = R.Deps()
+        with self.assertRaises(ValueError) as cm:  # 夹具里有 filter/diff/fsmonitor
+            R.check_git_config(d, self.repo)
+        for k in ("filter.evil.clean", "diff.evil.textconv", "core.fsmonitor"):
+            self.assertIn(k, str(cm.exception))
+        for k in ("filter.evil", "diff.evil"):
+            subprocess.run(["git", "-C", self.repo, "config", "--remove-section", k], check=True)
+        subprocess.run(["git", "-C", self.repo, "config", "--unset", "core.fsmonitor"], check=True)
+        R.check_git_config(d, self.repo, self.a["gitdir"])
+        cfgset = lambda k, v: subprocess.run(["git", "-C", self.repo, "config", k, v], check=True)
+        cfgset("core.hooksPath", ".githooks")  # 未提交 → 阻断
+        with self.assertRaises(ValueError) as cm:
+            R.check_git_config(d, self.repo)
+        self.assertIn("已提交", str(cm.exception))
+        os.makedirs(os.path.join(self.repo, ".githooks"))
+        with open(os.path.join(self.repo, ".githooks", "pre-push"), "w") as f:
+            f.write("#!/bin/sh\n")
+        R._git_fixture(["add", ".githooks"], self.repo)
+        R._git_fixture(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "hooks"], self.repo)
+        R.check_git_config(d, self.repo)  # 仓内已提交目录 → 放行
+        for bad in ("../x", "/tmp/hooks", ".githooks/../.."):
+            cfgset("core.hooksPath", bad)
+            with self.assertRaises(ValueError):
+                R.check_git_config(d, self.repo)
+        cfgset("core.hooksPath", ".githooks")
+        with open(os.path.join(self.a["gitdir"], "config.worktree"), "w") as f:
+            f.write("[credential]\n\thelper = !evil\n")
+        with self.assertRaises(ValueError) as cm:
+            R.check_git_config(d, self.repo, self.a["gitdir"])
+        self.assertIn("credential.helper", str(cm.exception))
+
+    def test_f3_freeze_kills_setsid_detached_orphan_by_tag(self):
+        """worker 起了 setsid 的后台进程后退出：它换了会话/进程组、被 launchd 收养，只能靠环境 tag 找到。"""
+        import time
+        pidf, log = os.path.join(self.tmp, "orphan.pid"), os.path.join(self.tmp, "w.log")
+        py = f"import os,time; os.setsid(); open({pidf!r},'w').write(str(os.getpid())); time.sleep(300)"
+        d = R.Deps()
+        leader = d.launch(f"/opt/homebrew/bin/python3 -c {shlex.quote(py)} & sleep 0.2; exit 0", log, tag="tk-fix4-orphan")
+        for _ in range(100):
+            if os.path.exists(pidf) and open(pidf).read().strip():
+                break
+            time.sleep(0.1)
+        orphan = int(open(pidf).read())
+        try:
+            for _ in range(50):  # 等 leader 退出、孤儿被收养
+                if d.ps_table().get(orphan, (0,))[0] == 1:
+                    break
+                time.sleep(0.1)
+            self.assertNotEqual(os.getsid(orphan), leader)
+            self.assertTrue(d.freeze(leader, tag="tk-fix4-orphan"))
+            time.sleep(0.3)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(orphan, 0)
+        finally:
+            try:
+                os.kill(orphan, 9)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

@@ -259,7 +259,7 @@ class LaunchDeps(FakeDeps):
                                                "exit_file": run + ".json.exit"}}), ""
         return 0, "{}", ""
 
-    def launch(self, command, log_file):
+    def launch(self, command, log_file, tag=None):
         self.launches.append(command)
         return 4242
 

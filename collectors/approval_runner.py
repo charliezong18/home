@@ -156,10 +156,12 @@ class Deps:
     def hd(self, args):
         return self.run([PYTHON, HD, *args], timeout=120)
 
-    def launch(self, command, log_file):
+    def launch(self, command, log_file, tag=None):
+        # tag：写进 worker 环境（FREEZE_TAG_ENV），freeze 按它找 setsid/detached 出去、已被 launchd 收养的后代
+        env = dict(os.environ, **{FREEZE_TAG_ENV: tag}) if tag else None
         with open(log_file, "ab") as lf:
             p = subprocess.Popen(["bash", "-c", command], stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
-                                 start_new_session=True)
+                                 start_new_session=True, env=env)
         return p.pid
 
     def proc_cmd(self, pid):
@@ -203,9 +205,107 @@ class Deps:
                 time.sleep(0.25)
         return not self.group_alive(pg)
 
-    def freeze(self, pid):
-        """worker 写了退出记录 → 收尾前冻结：杀光进程组并确认无存活。"""
-        return self.kill_group(pid)
+    def ps_table(self):
+        """{pid: (ppid, pgid, 带环境变量的命令行)}；ps -E 对同 uid 进程可见环境。"""
+        r = subprocess.run(["ps", "-axwwE", "-o", "pid=,ppid=,pgid=,command="], capture_output=True, text=True,
+                           timeout=30)
+        out = {}
+        for ln in r.stdout.splitlines():
+            f = ln.split(None, 3)
+            if len(f) >= 3 and f[0].isdigit() and f[1].isdigit() and f[2].isdigit():
+                out[int(f[0])] = (int(f[1]), int(f[2]), f[3] if len(f) > 3 else "")
+        return out
+
+    def process_tree(self, pid, tag=None):
+        """worker 的全部进程：进程组/会话 == pid、环境里带本单 tag（setsid + 父进程已死、被 launchd 收养的也认得出），
+        再沿 ppid 收齐所有后代。永不含 runner 自己、父进程、launchd。"""
+        table = self.ps_table()
+        found = set()
+        tag_re = re.compile(r"(?:^|\s)" + re.escape(f"{FREEZE_TAG_ENV}={tag}") + r"(?:\s|$)") if tag else None
+        for p, (_pp, pg, cmd) in table.items():
+            sid = None
+            try:
+                sid = os.getsid(p)
+            except OSError:
+                pass
+            if p == pid or pg == pid or sid == pid or (tag_re and tag_re.search(cmd)):
+                found.add(p)
+        grew = True
+        while grew:
+            kids = {p for p, (pp, _pg, _c) in table.items() if pp in found and p not in found}
+            found |= kids
+            grew = bool(kids)
+        return found - {os.getpid(), os.getppid(), 0, 1}
+
+    def freeze(self, pid, tag=None):
+        """worker 写了退出记录 → 收尾前冻结：先 SIGSTOP 整棵进程树（防边杀边 fork，直到不再冒出新进程），
+        再 SIGKILL 树里每个进程 + 杀进程组；最后重扫，仍有存活 → False（调用方阻断收尾）。"""
+        try:
+            pid = int(pid)
+        except (ValueError, TypeError):
+            return False
+        if pid <= 1:
+            return False
+        seen = set()
+        for _ in range(10):
+            new = self.process_tree(pid, tag) - seen
+            if not new:
+                break
+            for p in new:
+                try:
+                    os.kill(p, signal.SIGSTOP)
+                except OSError:
+                    pass
+            seen |= new
+        for p in seen:
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+        if not self.kill_group(pid):
+            return False
+        for _ in range(20):
+            if not self.process_tree(pid, tag):
+                return True
+            time.sleep(0.25)
+        return False
+
+    def git_config_list(self, path):
+        """读一个 git 配置文件的全部键（--file：不跟 include，不发现仓、不执行任何东西）。返回 [(key, value|None)]。"""
+        out = self.git(["config", "--file", path, "--null", "--list"], "/", isolated=True)
+        items = []
+        for rec in out.split("\0"):
+            if rec:
+                k, _, v = rec.partition("\n")
+                items.append((k, v if "\n" in rec else None))
+        return items
+
+    def remove_worktree(self, repo, wt):
+        """用 runner 记录的主仓 git 目录删 worktree（--force：不在 worktree 里跑 status），再 rmtree 残留、prune。
+        主仓 config 未过白名单时不跑 git，只删目录（admin 目录留给人工 prune）。"""
+        import shutil
+        import tempfile
+        common = os.path.join(os.path.realpath(repo), ".git")
+        try:
+            check_git_config(self, repo)
+            git_ok = True
+        except ValueError as e:
+            A.log(f"autoexec 清理 worktree {wt}：主仓 config 未过白名单，不跑 git，只删目录：{e}")
+            git_ok = False
+        empty = tempfile.mkdtemp(prefix="wt-rm-")
+        try:
+            g = [f"--git-dir={common}", *GIT_ISOLATE_C, *GIT_SAFE_C]
+            if git_ok:
+                self.git([*g, "worktree", "remove", "--force", wt], empty, isolated=True, check=False)
+            if os.path.islink(wt):
+                os.unlink(wt)
+            elif os.path.lexists(wt):
+                shutil.rmtree(wt)  # rmtree 不跟随符号链接
+            if git_ok:
+                self.git([*g, "worktree", "prune"], empty, isolated=True, check=False)
+        finally:
+            shutil.rmtree(empty, ignore_errors=True)
+        return not os.path.lexists(wt)
 
     def commit_snapshot(self, a, message, snap, key):
         return commit_snapshot(self, a, message, snap, key)
@@ -747,6 +847,82 @@ MAX_TOTAL_DELTA = 1024 * 1024             # 全部变更合计多出的字节
 MAX_CHANGED = 300                         # 变更（新增+修改+删除）文件数
 
 
+# CI 配置：push 到 GitHub 分支后，on: push 的 workflow 用「被推分支里的文件」在人审 PR 之前就执行并拿到仓库凭据；
+# 其他 CI 同理。自动执行一律不得新增/修改/删除这些路径（rev37c F1）。
+CI_PATH_RE = re.compile(r"^(?:\.github/|\.gitlab-ci\.ya?ml$|\.gitlab/|\.circleci/|\.buildkite/|\.travis\.ya?ml$|"
+                        r"\.drone\.ya?ml$|\.woodpecker(?:\.ya?ml$|/)|azure-pipelines\.ya?ml$|\.azure-pipelines/|"
+                        r"bitbucket-pipelines\.ya?ml$|\.?appveyor\.ya?ml$|Jenkinsfile$|\.jenkins/|cloudbuild\.ya?ml$|"
+                        r"\.semaphore/|\.cirrus\.ya?ml$|codemagic\.ya?ml$)", re.I)
+FREEZE_TAG_ENV = "MENXIA_AUTOEXEC_TAG"
+
+# 主仓 .git/config（及 config.worktree）白名单（rev37c F4）：runner 在沙箱外 fetch/push/config 读取/worktree 增删之前校验，
+# 不在名单里的键（credential.helper、core.askPass/sshCommand/fsmonitor/editor/pager、url.*.insteadOf、http.*、alias.*、
+# include/includeIf、filter.*、diff.*.textconv …）一律阻断并报警。名单按 ~/Developer 下现有主仓实际出现的键列。
+GIT_CONFIG_ALLOW = {
+    "core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.ignorecase",
+    "core.precomposeunicode", "core.symlinks", "core.hookspath",  # hookspath 另验：必须指向仓内已提交目录
+    "remote.origin.url", "remote.origin.fetch", "user.name", "user.email",
+}
+GIT_CONFIG_ALLOW_RE = re.compile(r"branch\.[^\s]+\.(?:remote|merge)|remote\.[^\s.]+\.(?:url|fetch)")  # 只 fetch/push origin
+# 只在值精确匹配时放行的键（现有仓里实际出现、且该值不执行任何东西）：
+GIT_CONFIG_ALLOW_VALUE = [
+    (re.compile(r"merge\.[^\s.]+\.driver", re.I), re.compile(r"true")),           # review：no-op 的 ours 合并驱动
+    (re.compile(r"remote\.origin\.promisor", re.I), re.compile(r"true")),         # 部分克隆（blob:none）
+    (re.compile(r"remote\.origin\.partialclonefilter", re.I), re.compile(r"blob:none|blob:limit=\d+[kmg]?|tree:\d+")),
+]
+
+
+def check_git_config(deps, repo, gitdir=None):
+    """校验主仓 .git/config 与 config.worktree（主仓的 + 本单 gitdir 的）。不合规 → ValueError（并记日志报警）。"""
+    common = os.path.join(os.path.realpath(repo), ".git")
+    files = [os.path.join(common, "config"), os.path.join(common, "config.worktree")]
+    if gitdir:
+        files.append(os.path.join(gitdir, "config.worktree"))
+    bad = []
+    for i, path in enumerate(files):
+        if os.path.islink(path):
+            bad.append(f"{path} 是符号链接")
+            continue
+        if not os.path.exists(path):
+            if i == 0:
+                bad.append(f"{path} 不存在")
+            continue
+        for k, v in deps.git_config_list(path):
+            kl = k.lower()
+            if any(kr.fullmatch(k) and vr.fullmatch(v or "") for kr, vr in GIT_CONFIG_ALLOW_VALUE):
+                continue
+            if kl not in GIT_CONFIG_ALLOW and not GIT_CONFIG_ALLOW_RE.fullmatch(k):
+                bad.append(f"{os.path.basename(path)}: {k}")
+            elif kl == "core.hookspath":
+                why = _hookspath_bad(deps, common, v)
+                if why:
+                    bad.append(f"{os.path.basename(path)}: core.hooksPath={v!r} {why}")
+    if bad:
+        msg = (f"主仓 {repo} 的 git 配置出现白名单外的键，已阻断（可能被改过，沙箱外 fetch/push 会执行它）："
+               + "；".join(bad[:8]))
+        A.log("autoexec 报警：" + msg)
+        raise ValueError(msg)
+
+
+def _hookspath_bad(deps, common, v):
+    """core.hooksPath 只放行「仓内相对路径、且是 HEAD 里已提交的目录」（如 .githooks）。返回原因或 None。"""
+    if not v or v.startswith(("/", "~")) or "\\" in v or any(p in ("..", "") for p in v.rstrip("/").split("/")):
+        return "不是仓内相对路径"
+    out = deps.git([f"--git-dir={common}", *GIT_SAFE_C, "ls-tree", "-d", "HEAD", "--", v.rstrip("/")], "/",
+                   isolated=True, check=False)
+    if not re.match(r"040000 tree [0-9a-f]+\t", out):
+        return "不是 HEAD 里已提交的目录"
+    return None
+
+
+class SnapshotBlocked(ValueError):
+    """快照扫描阻断；changed = 已通过检查、落在 runner 快照目录里的文件（供保留到 outputs 待查）。"""
+
+    def __init__(self, msg, changed=(), bad=()):
+        super().__init__(msg)
+        self.changed, self.bad = list(changed), list(bad)
+
+
 def git_blob_sha(data):
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
@@ -850,7 +1026,9 @@ def snapshot_changes(deps, a, snap):
         if kind == "same":
             continue
         if kind == "gone":
-            if old:
+            if old and CI_PATH_RE.match(path):
+                bad.append(f"{path} 是 CI 配置，自动执行不得删除")
+            elif old:
                 deleted.append(path)
             continue
         read_total += len(data)
@@ -858,6 +1036,9 @@ def snapshot_changes(deps, a, snap):
             bad.append(f"worktree 总量超过 {SNAP_MAX_READ_TOTAL // 2**20}MB")
             break
         if old and old[0] == mode and old[1] == git_blob_sha(data):
+            continue
+        if CI_PATH_RE.match(path):
+            bad.append(f"{path} 是 CI 配置（.github/ 等，推送后会在人审前执行），自动执行不得新增/修改")
             continue
         if old and old[0] not in ("100644", "100755"):
             bad.append(f"{path} 改变了文件类型（原 {old[0]}）")
@@ -886,7 +1067,8 @@ def snapshot_changes(deps, a, snap):
     if delta_total > MAX_TOTAL_DELTA:
         bad.append(f"变更合计多出 {delta_total} 字节，超过 {MAX_TOTAL_DELTA // 1024}KB")
     if bad:
-        raise ValueError("提交前检查：" + "；".join(bad[:5]) + f"，已阻断 commit/push（worktree {wt} 保留待查）")
+        raise SnapshotBlocked("提交前检查：" + "；".join(bad[:5]) + "，已阻断 commit/push（worktree 由执行器删除，"
+                              "通过检查的快照文件保留到 outputs 的 blocked-snapshot/ 待查）", changed, bad)
     return changed, deleted
 
 
@@ -922,6 +1104,8 @@ def checkout_commit(deps, a, commit, dest):
     """把已提交的 commit 检出到 runner 的干净目录（local_test 用，不在 worker 的 worktree 上跑测试）；
     同样隔离 attributes（不跑 smudge filter / eol 转换）。"""
     idx = os.path.join(os.path.dirname(dest), os.path.basename(dest) + ".index")
+    # 用主仓 git 目录（commit 对象在共享对象库里）：worktree 及其 gitdir 在 integrate 结束时已被删除
+    a = dict(a, gitdir=os.path.dirname(os.path.dirname(a["gitdir"]))) if a.get("gitdir") else a
     snap_git(deps, a, ["read-tree", commit], dest, index=idx)
     snap_git(deps, a, ["checkout-index", "-a", "-f"], dest, index=idx, work_tree=dest)
     os.unlink(idx)
@@ -1422,6 +1606,7 @@ def ensure_worktree(job, scope, cfg, deps):
         return None, None, {}
     repo = repo_path(scope, deps)
     wt = os.path.join(cfg["worktrees_dir"], os.path.basename(repo), slug(job["key"]))
+    check_git_config(deps, repo)  # 沙箱外 fetch / worktree add / remote get-url 之前
     if not os.path.isdir(wt):
         deps.git([*GIT_SAFE_C, "fetch", "origin", "main"], repo)
         deps.git([*GIT_SAFE_C, "worktree", "add", "-b", branch_of(job["key"]), wt, "origin/main"], repo)
@@ -1475,7 +1660,7 @@ def launch(job, disp, deps):
             raise StepError("上次启动 worker 中途崩溃（pid 占位未写完），不重复启动")
         return int(txt)
     os.close(fd)
-    pid = deps.launch(disp["command"], os.path.join(d, "worker.log"))
+    pid = deps.launch(disp["command"], os.path.join(d, "worker.log"), tag=disp["task_id"])
     with open(pid_file, "w") as f:
         f.write(str(pid))
     deps.hd(["attach", "--task-id", disp["task_id"], "--process-id", str(pid), "--event-id", f"{disp['task_id']}-attach"])
@@ -1601,12 +1786,17 @@ def integrate(job, cfg, deps, o):
     if not deps.dotgit_ok(wt, a["gitdir"]):
         raise ValueError(f"worktree {wt} 的 .git 被改动（不再是指向 {a['gitdir']} 的指针文件），已阻断 commit/push")
     gh_repo = gh_repo_of(a["origin_url"])
+    check_git_config(deps, a["repo"], a["gitdir"])  # config --get user.* 与 push 之前
     import shutil
     import tempfile
     snap = tempfile.mkdtemp(prefix="snap-", dir=work_dir(key))  # runner 自己的目录（worker 写不到）
     try:
         msg = f"autoexec: {job.get('title')}\n\n门下 {link(job)}\n键 {key}"
-        res = deps.commit_snapshot(a, msg, snap, key)  # 冻结后的快照 → 扫描 → plumbing 提交（见 snapshot_changes）
+        try:
+            res = deps.commit_snapshot(a, msg, snap, key)  # 冻结后的快照 → 扫描 → plumbing 提交（见 snapshot_changes）
+        except SnapshotBlocked as e:
+            keep_blocked_snapshot(e, out_dir(job, cfg))
+            raise
         spec = check_refspec(res["branch"], key)
         if not res["ahead"]:
             raise ValueError("worker 自报完成但 worktree 没有任何改动")
@@ -1622,6 +1812,41 @@ def integrate(job, cfg, deps, o):
                    f"autoexec: {job.get('title')}", "--body", body], cwd=a["repo"]).strip().splitlines()[-1]
     patch(key, pr_url=url, pr_commit=res["head"])
     return url
+
+
+def keep_blocked_snapshot(e, outd):
+    """阻断时保留待查的是快照（runner 临时目录里已通过检查的普通文件），不是 worker 的 worktree。
+    被拒的文件（可能是凭据/二进制/符号链接）不复制，只在 manifest 里列原因。"""
+    dest = os.path.join(outd, "blocked-snapshot")
+    manifest = {"blocked": e.bad, "files": []}
+    for i, (path, mode, fn, _delta) in enumerate(e.changed):
+        with open(fn, "rb") as f:
+            safe_write(os.path.join(dest, "files", str(i)), f.read().decode("utf-8"), root=outd)
+        manifest["files"].append({"path": path, "mode": mode, "copy": f"files/{i}"})
+    safe_write(os.path.join(dest, "manifest.json"), json.dumps(manifest, ensure_ascii=False, indent=1), root=outd)
+    return dest
+
+
+def cleanup_worktree(job, cfg, deps):
+    """integrate 结束（成功或阻断）/ 收尾 / 放弃时：runner 用自己记录的主仓删掉 worker 的 worktree（rev37c F2：
+    worktree 留着 = 给之后进目录跑 git 的人/agent 留 wt/.git 指针陷阱）。幂等；只删 worktrees_dir 下的目录。"""
+    a, key = ax(job), job["key"]
+    wt = a.get("worktree")
+    if not wt or a.get("worktree_removed") or not a.get("repo"):
+        return
+    root = os.path.realpath(cfg["worktrees_dir"])
+    if not os.path.realpath(os.path.dirname(wt)).startswith(root + os.sep):
+        patch(key, cleanup_error=f"worktree {wt} 不在 {root} 下，拒绝删除")
+        return
+    try:
+        ok = deps.remove_worktree(a["repo"], wt)
+    except Exception as e:  # noqa: BLE001 — 清理失败不改结论，记台账交人
+        patch(key, cleanup_error=f"删除 worktree 失败：{e}"[:300])
+        return
+    if ok:
+        patch(key, worktree_removed=A.iso(now()))
+    else:
+        patch(key, cleanup_error=f"worktree {wt} 删除后仍存在")
 
 
 def ci_state(rollup):
@@ -1656,21 +1881,21 @@ def verify(job, cfg, deps):
         return "blocked", f"PR 分支不对：head={info.get('headRefName')} base={info.get('baseRefName')}"
     if info.get("mergedAt") or info.get("state") != "OPEN":
         return "blocked", f"PR 状态异常：state={info.get('state')} mergedAt={info.get('mergedAt')}（执行器从不合并）"
+    # CI 只作参考，绝不当 done 依据（rev37c F1：CI 跑的是被推分支里的配置，worker 能自证通过）；
+    # done 只由 runner 自己的检查决定：在 runner 提交的 commit 的干净检出上、沙箱内复跑定范围声明的测试。CI 失败仍算阻断信号。
     ci = ci_state(info.get("statusCheckRollup"))
-    if ci == "success":
-        return "done", f"PR {a['pr_url']} 开着、未合并，CI success"
+    ci_note = f"CI（仅参考，不作 done 依据）：{ci}"
     if ci == "failure":
         return "blocked", f"PR {a['pr_url']} CI 失败"
-    if ci == "pending":
-        waited = now() - A.parse(a.get("verifying_at") or A.iso(now()))
-        if waited > _dt.timedelta(hours=cfg["verify_timeout_hours"]):
-            return "blocked", f"CI 超过 {cfg['verify_timeout_hours']} 小时仍未出结论"
-        return "wait", "CI 进行中"
     tests = load_json(os.path.join(work_dir(key), "scope.json")).get("test_commands") or []
     if not tests:
-        return "blocked", "仓无 CI，定范围也没声明测试命令，无法独立核验"
-    if not a.get("pr_commit") or not a.get("gitdir"):
-        return "blocked", "仓无 CI，台账缺 runner 提交的 commit，无法在干净检出上复跑测试"
+        return "blocked", f"定范围没声明测试命令，执行器无法独立核验（{ci_note}）"
+    if not a.get("pr_commit") or not a.get("gitdir") or not a.get("repo"):
+        return "blocked", "台账缺 runner 提交的 commit，无法在干净检出上复跑测试"
+    try:
+        check_git_config(deps, a["repo"])  # 检出前：检出读主仓 config
+    except ValueError as e:
+        return "blocked", str(e)
     import shutil
     import tempfile
     logs, tmp = [], tempfile.mkdtemp(prefix="verify-", dir=work_dir(key))
@@ -1682,10 +1907,10 @@ def verify(job, cfg, deps):
             rc, out = deps.local_test(t, chk)
             logs.append(f"$ {t}  → rc={rc}\n{scrub(out)[0][-800:]}")
             if rc != 0:
-                return "blocked", "仓无 CI，本地复跑测试失败：\n" + "\n".join(logs)
+                return "blocked", f"本地复跑测试失败（{ci_note}）：\n" + "\n".join(logs)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    return "done", f"PR {a['pr_url']} 开着、未合并；仓无 CI，沙箱内本地复跑测试通过：\n" + "\n".join(logs)
+    return "done", f"PR {a['pr_url']} 开着、未合并；执行器在干净检出上沙箱内复跑测试通过（{ci_note}）：\n" + "\n".join(logs)
 
 
 def check_worker(job, cfg, deps):
@@ -1695,9 +1920,9 @@ def check_worker(job, cfg, deps):
         to_finishing(key, False, "dispatch.json 丢失，无法确认 worker", "派工记录丢失")
         return ""
     if os.path.exists(disp["exit_file"]):
-        # 冻结：先杀光 worker 进程组（含它留下的后台进程）并确认无存活，再读结果、进收尾
-        if a.get("pid") and not deps.freeze(a["pid"]):
-            raise StepError("worker 已写退出记录，但进程组里仍有杀不掉的进程，拒绝收尾")
+        # 冻结：杀光 worker 进程树（进程组/会话/环境 tag/全部后代，含 setsid 出去的 detached 进程）并确认无存活，再读结果、进收尾
+        if a.get("pid") and not deps.freeze(a["pid"], tag=a.get("task_id") or disp.get("task_id")):
+            raise StepError("worker 已写退出记录，但进程树里仍有杀不掉的进程，拒绝收尾")
         o = evaluate_run(disp)
         if not o["ok"]:
             to_finishing(key, False, o["reason"], o["summary"], **{k: v for k, v in o.items()
@@ -1733,8 +1958,10 @@ def do_integrate(job, cfg, deps):
     try:
         url = integrate(job, cfg, deps, o)
     except ValueError as e:
+        cleanup_worktree(read_ledger()["jobs"][key], cfg, deps)  # 阻断：删 worktree（快照已留 outputs）
         to_finishing(key, False, str(e), str(e)[:200], result=o.get("result", ""))
         return ""
+    cleanup_worktree(read_ledger()["jobs"][key], cfg, deps)  # 成功：verify 从主仓检出 pr_commit，不再需要 worktree
     if read_ledger()["jobs"][key]["state"] == "executing":
         A.transition(key, "verifying", by="autoexec", event_id=f"verify-{key}")
     patch(key, phase="verifying", verifying_at=A.iso(now()), outcome=dict(o, prs=[url] if url else []))
@@ -1815,7 +2042,7 @@ def report_ref(job):
     return f"https://menxia-reader.github.io/menxia/?pr={n}" if n else "报告待发布"
 
 
-def publish(job, cfg, deps, rpath):
+def publish(job, cfg, deps, rpath, text):
     """呈门下。每步打标，崩溃重启不重发；失败交给 retry_limit。
     返回 False = 读物折号还没出来，评论暂缓（下一轮再来）。"""
     key, a, o = job["key"], ax(job), ax(job)["outcome"]
@@ -1835,7 +2062,7 @@ def publish(job, cfg, deps, rpath):
             patch(key, service_comment=A.iso(now()))
         return
     if not a.get("result_pr"):
-        open_result_folder(job, deps, rpath)
+        open_result_folder(job, deps, rpath, text)
     j = read_ledger()["jobs"][key]
     if not ax(j).get("gh_comment"):
         deps.gh(["pr", "comment", str(job["pr"]), "-R", A.REPO, "--body", body_for(j)])
@@ -1846,12 +2073,12 @@ def result_branch(key):
     return f"autoexec-result/{slug(key)}"
 
 
-def open_result_folder(job, deps, rpath):
+def open_result_folder(job, deps, rpath, text):
     """呈结果读物折（批次一 A4）：不再派 LLM worker（它要读不可信的执行结果），执行器用 gh api 确定性地开折：
     建分支 → 放报告文件 → gh pr create（kind:交付、wait:你读 + 原折 proj:*）。每步打标，重跑不重复。"""
     key, a = job["key"], ax(job)
     b, path = result_branch(key), f"results/{slug(key)}/RESULT.zh-CN.md"
-    text, hits = scrub(safe_read(rpath))
+    text, hits = scrub(text)  # runner 内存里 render_report 的文本，不回读 outputs 里的文件
     if hits:  # render_report 已擦过；再擦一次只是兜底，命中说明有漏网形状，报告里已替换
         A.log(f"autoexec {key}: 结果报告上传前又擦掉 {hits} 处疑似凭据")
     if not a.get("result_branch"):
@@ -1897,11 +2124,15 @@ def finish(job, cfg, deps):
     key, o = job["key"], ax(job)["outcome"]
     scope = load_json(os.path.join(work_dir(key), "scope.json")) or {}
     rpath = report_path(job, cfg)
+    cleanup_worktree(job, cfg, deps)  # 没走到 integrate 的失败路径也删 worktree（幂等）
+    # 报告文本留在 runner 内存里直接交给 publish 上传；outputs 里的文件只是本机副本，永不回读（rev37c F3：
+    # outputs 是 worker 可写目录，写完到上传之间可被残留进程替换）
+    text = render_report(job, scope, o)
     if not ax(job).get("report"):
-        safe_write(rpath, render_report(job, scope, o), root=out_dir(job, cfg))
+        safe_write(rpath, text, root=out_dir(job, cfg))
         job = patch(key, report=rpath)
     close_state(key, o, rpath)
-    if publish(read_ledger()["jobs"][key], cfg, deps, rpath) is False:
+    if publish(read_ledger()["jobs"][key], cfg, deps, rpath, text) is False:
         return ""  # 等读物折号：留在 finishing，下一轮继续
     try:
         A.sync(key, deps.gh_json, deps.gh_edit)
@@ -1917,6 +2148,8 @@ def give_up(job, cfg, deps, err):
     key, a = job["key"], ax(job)
     if worker_alive(a, deps):
         deps.kill_group(a["pid"])
+    if a.get("worktree") and not worker_alive(a, deps):
+        cleanup_worktree(job, cfg, deps)
     reason = f"阶段 {a.get('phase')} 连续出错 {a.get('errors')} 次，放弃：{err}"
     if is_refresh(job):  # 「更新」单：服务里标 failed（尽力）→ blocked → 关单，不写报告
         try:
