@@ -446,16 +446,26 @@ def test_vanished_worker_without_exit_records_log_tail(state):
 
 
 def test_refresh_worker_tools_and_argv():
-    outd = "/tmp/rf-out"
-    tools = R.refresh_tools(outd)
-    assert "Bash" not in " ".join(tools) and "Read" in tools and "WebSearch" in tools
-    assert f"Write({R.scoped(outd)})" in tools and "Write" not in tools
-    argv = ["claude", "-p", "--strict-mcp-config", "--allowedTools", "Bash", "Edit", "--", "prompt"]
-    new = R.rewrite_worker_argv([x for x in argv if x != "--strict-mcp-config"], "/s.json", tools, replace=True)
-    i, j = new.index("--allowedTools"), new.index("--")
-    assert new[i + 1:j] == tools and "--strict-mcp-config" not in new
-    deny = R.refresh_settings(outd)["permissions"]["deny"]
-    assert "WebFetch" not in deny and "WebSearch" not in deny and "Bash" in deny
+    """A3：调研步只有 Web 工具、零本地读；写作步断网、只读本单目录、只写 out/；两步都 --strict-mcp-config、无 menxia MCP。"""
+    import tempfile
+    base = ["claude", "-p", "--model", "opus", "--tools", "Read,Grep,ToolSearch", "--allowedTools", "Read", "Skill",
+            "mcp__claude_ai_menxia__revise_review", "--", "prompt"]
+    with tempfile.TemporaryDirectory() as t:
+        new = R.sandbox_worker(base, os.path.join(t, "r.json"), **R.refresh_research_sandbox(t))
+        tools = new[new.index("--tools") + 1]
+        allowed = new[new.index("--allowedTools") + 1:new.index("--")]
+        assert tools == "WebSearch,WebFetch" and allowed == ["WebSearch", "WebFetch"]
+        assert "--strict-mcp-config" in new and "--restricted" in new and not any("mcp__" in x for x in new)
+        s = R.load_json(os.path.join(t, "r.json"))
+        assert s["permissions"]["allow"] == [] and "Bash" in s["permissions"]["deny"]
+        outd = os.path.join(t, "o")
+        os.makedirs(os.path.join(outd, "out"))
+        new = R.sandbox_worker(base, os.path.join(t, "w.json"), **R.refresh_write_sandbox(outd))
+        assert new[new.index("--tools") + 1] == "Read,Grep,Glob,Edit,Write"
+        s = R.load_json(os.path.join(t, "w.json"))
+        assert {"WebFetch", "WebSearch", "Bash"} <= set(s["permissions"]["deny"])
+        assert s["sandbox"]["filesystem"]["allowWrite"] == [os.path.join(outd, "out")]
+        assert not any("mcp__" in x for x in new) and "--strict-mcp-config" in new
 
 
 # ---------- 回归（真实联调第三轮，2026-11-22）：worker 读不到原文 ----------
@@ -495,10 +505,15 @@ def test_refresh_prompt_lists_source_paths(state):
     svc = FakeService([3])
     key, c, deps, _ = _dispatch(state, svc)
     outd = R.out_dir({"key": key}, c)
+    # 调研步（第一个 worker）：原文正文直接塞进 prompt（它没有任何本地读工具），不给本地路径
     for p in DOCS:
-        assert f"`{os.path.join(outd, 'source', 'v3', p)}`" in deps.context
-    assert os.path.join(outd, "out") + "/<同路径>" in deps.context
-    assert "Glob" not in deps.context and "全部文档" in deps.context
+        assert f"原文 /api/v1/reviews/{RID}/revisions/3/content/{R.urllib.parse.quote(p)}" in deps.context
+        assert os.path.join(outd, "source", "v3", p) not in deps.context
+    # 写作步 brief：列出本地原文路径、out/ 规则；不再让 worker 调 revise_review
+    b3 = R.refresh_brief(R.read_ledger()["jobs"][key], c, 3, DOCS)
+    for p in DOCS:
+        assert f"`{os.path.join(outd, 'source', 'v3', p)}`" in b3
+    assert os.path.join(outd, "out") + "/<同路径>" in b3 and "全部文档" in b3 and "revise_review" not in b3
     # prompt 函数本身：列出每个 source 路径
     b = R.refresh_brief({"key": key, "title": "t", "review_id": RID, "request_id": REQ, "source": A.SERVICE}, c, 7,
                         ["docs/a.md"])

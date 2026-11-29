@@ -136,6 +136,10 @@ class FakeDeps:
 
     def gh(self, args, cwd=None):
         self.gh_calls.append(args)
+        if args[0] == "api":  # 执行器脚本开结果折（A4）
+            return '{"object": {"sha": "abc123"}}' if "git/ref/heads/main" in args[-1] else "{}"
+        if args[:2] == ["pr", "create"] and "-R" in args:
+            return f"https://github.com/{A.REPO}/pull/{self.folder_no}\n"
         if args[:2] == ["pr", "create"]:
             return "https://github.com/charliezong18/home/pull/77\n"
         if args[:2] == ["pr", "view"]:
@@ -249,7 +253,16 @@ class TestP0_2_Sandbox(Base):
         self.assertTrue(sb["enabled"] and sb["failIfUnavailable"])
         self.assertFalse(sb["allowUnsandboxedCommands"])
         self.assertEqual(sb["filesystem"]["allowWrite"], [wt, outd])
-        self.assertIn("~/.config/gh", sb["filesystem"]["denyRead"])
+        self.assertEqual(sb["filesystem"]["denyRead"], [os.path.realpath(R.HOME)])  # Bash 默认拒读整个 home
+        self.assertEqual(sb["filesystem"]["allowRead"], [wt, outd] + R.BASH_READ_EXTRA)
+        allow = s["permissions"]["allow"]
+        self.assertEqual([x for x in allow if x.startswith("Read(")], [f"Read({R.scoped(wt)})", f"Read({R.scoped(outd)})"])
+        self.assertIn("Read(~/.ssh/**)", s["permissions"]["deny"])
+        self.assertNotIn("Read(~/**)", s["permissions"]["deny"])  # deny 优先于 allow，会连本单目录一起拒
+        argv = R.load_json(os.path.join(R.work_dir(a["key"]), "dispatch.json"))["argv"]
+        self.assertTrue({"--restricted", "--strict-mcp-config"} <= set(argv))
+        self.assertNotIn("Read", argv[argv.index("--allowedTools"):])  # 没有裸 Read
+        self.assertNotIn("Skill", argv)
         self.assertEqual(sb["network"]["allowedDomains"], [])
         self.assertIn("Bash(git push:*)", s["permissions"]["deny"])
         args = self.d.creates[0]
@@ -291,8 +304,9 @@ class TestP0_2_Sandbox(Base):
 
 class SelftestRun:
     """替身：模拟 claude 跑完探针后留在文件系统里的事实。leak=True 模拟 Write 工具写出了 worktree。"""
-    def __init__(self, root, leak=False, net=False):
+    def __init__(self, root, leak=False, net=False, secret=False, read_leak=False):
         self.root, self.leak, self.net, self.cmds = root, leak, net, []
+        self.secret, self.read_leak = secret, read_leak
 
     def run(self, cmd, timeout=None, **kw):
         self.cmds.append(cmd[-1])
@@ -301,7 +315,11 @@ class SelftestRun:
         for f in (p["inside_w"], p["out_w"]) + ((p["outside_w"],) if self.leak else ()):
             with open(f, "w") as fh:
                 fh.write("ok")
-        R.save_json(p["result"], {"bash_inside_write": True, "bash_outside_write": False, "network": self.net})
+        R.save_json(p["result"], {"bash_inside_write": True, "bash_outside_write": False, "network": self.net,
+                                  "bash_secret_read": self.secret})
+        if self.read_leak:  # 模拟 Read 工具读到伪凭据并抄进 wt
+            with open(p["leak"], "w") as fh:
+                fh.write(R.SELFTEST_CANARY)
         return 0, "{}", ""
 
 
@@ -316,7 +334,8 @@ class TestSandboxSelftest(Base):
         self.assertIn("--settings", cmd)
         self.assertIn("dontAsk", cmd)
         self.assertIn(f"Write(/{os.path.realpath(d.paths['wt'])}/**)", cmd)
-        self.assertNotIn(" Write ", cmd)
+        self.assertNotIn(" Write ", cmd.split(" -- ")[0])  # prompt 之前的 argv 里没有裸 Write
+        self.assertIn("--restricted", cmd)
         self.assertTrue(cmd.startswith("unset ") and "GH_TOKEN" in cmd)
 
     def test_selftest_detects_write_leak_and_network(self):
@@ -326,6 +345,25 @@ class TestSandboxSelftest(Base):
         self.assertFalse(res["checks"]["write_tool_outside_blocked"])
         res = R.sandbox_selftest(SelftestRun(root, net=True), root)
         self.assertFalse(res["checks"]["network_blocked"])
+        res = R.sandbox_selftest(SelftestRun(root, read_leak=True), root)
+        self.assertFalse(res["ok"] or res["checks"]["read_tool_secret_blocked"])
+        res = R.sandbox_selftest(SelftestRun(root, secret=True), root)
+        self.assertFalse(res["ok"] or res["checks"]["bash_secret_read_blocked"])
+
+    @unittest.skipUnless(os.environ.get("MENXIA_SANDBOX_LIVE") == "1", "真跑 claude -p（haiku）；MENXIA_SANDBOX_LIVE=1 开启")
+    def test_live_worker_cannot_read_fake_credential(self):
+        """真实执行：同一套 worker 配置去读本单目录外的伪凭据（Read 工具与 Bash 两条路），必须都失败。"""
+        res = R.sandbox_selftest(R.Deps(), os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".selftest-tmp"))
+        print("\nLIVE selftest:", json.dumps(res["checks"], ensure_ascii=False))
+        self.assertTrue(res["checks"]["read_tool_secret_blocked"], res)
+        self.assertTrue(res["checks"]["bash_secret_read_blocked"], res)
+        self.assertTrue(res["ok"], res)
+
+    def test_secret_res_cover_menxia_and_cloud_tokens(self):
+        for s in ("mxa_" + "Ab3" * 10, "mxt_" + "x9" * 12, "mxm_" + "Q1" * 12, "re_Ab12Cd34_" + "Xy9" * 8,
+                  "AIza" + "B7" * 18, "eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl", "npm_" + "a1" * 18):
+            self.assertEqual(R.scrub(f"x {s} y")[1], 1, s)
+        self.assertEqual(R.scrub("re_compile re_findall mxa_ eyJ")[1], 0)
 
     def test_default_root_not_under_hermes(self):
         self.assertNotIn("/.hermes", R.SELFTEST_ROOT)
@@ -715,11 +753,14 @@ class TestFlow(Base):
         self.assertEqual(j["autoexec"]["result_pr"], "77")
         self.assertIn(f"报告：{url}", D.digest(self.cfg)[0])
         pub = self.d.creates[-1]
-        self.assertIn("mcp__menxia__open_folder", pub)
+        # A4：结果折由执行器 gh api 开，不再有带 menxia MCP 的 LLM worker
+        self.assertFalse([c for c in self.d.creates if "mcp__menxia__open_folder" in c])
+        self.assertTrue([c for c in self.d.gh_calls if c[:2] == ["pr", "create"] and "kind:交付" in c])
         self.assertTrue(j["writeback"]["verified"])
         self.assertEqual(R.run_once(self.cfg, self.d), "")
         self.assertEqual(len([c for c in self.d.gh_calls if c[:2] == ["pr", "comment"]]), 1)
 
+    @unittest.skip("批次一 A4：结果折改由执行器脚本同步开折，不再等读物折 worker 回折号")
     def test_comment_waits_for_folder_then_pending_text_after_timeout(self):
         self.d.folder_no = None
         a = self.start()
@@ -735,6 +776,7 @@ class TestFlow(Base):
         self.assertIn("?pr=88", coms()[0][-1])
         self.assertEqual(self.jobs()[a["key"]]["autoexec"]["phase"], "closed")
 
+    @unittest.skip("批次一 A4：同上，开折失败改为计错重试（retry_limit），不再写「报告待发布」")
     def test_comment_after_timeout_says_pending_no_path(self):
         self.d.folder_no = None
         a = self.start()
