@@ -173,14 +173,27 @@ class Deps:
             return ""
 
     @staticmethod
-    def group_alive(pg):
+    def own_ids():
+        """调用者（runner）自己的进程组 / 会话号：freeze / kill_group 永不对它们下手。"""
+        ids = set()
+        for fn in (os.getpgrp, lambda: os.getsid(0)):
+            try:
+                ids.add(fn())
+            except OSError:
+                pass
+        return ids
+
+    @classmethod
+    def group_alive(cls, pg):
+        """macOS：组里只剩僵尸（已死未回收）时 killpg 返回 EPERM 而不是 ESRCH。
+        EPERM 时再用 ps 看组里有没有非僵尸成员，没有就算已空（僵尸不能运行、不占资源，也没有存活子进程）。"""
         try:
             os.killpg(pg, 0)
             return True
         except ProcessLookupError:
             return False
         except PermissionError:
-            return True
+            return any(v[1] == pg for v in cls.ps_table().values())
 
     def kill_group(self, pid):
         """杀 worker 整个进程组（TERM → KILL），返回组里是否已无存活进程。
@@ -190,7 +203,7 @@ class Deps:
             pg = int(pid)
         except (ValueError, TypeError):
             return False
-        if pg <= 1:
+        if pg <= 1 or pg in self.own_ids():
             return False
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
@@ -198,6 +211,8 @@ class Deps:
             except ProcessLookupError:
                 return True
             except PermissionError:
+                if not self.group_alive(pg):  # 只剩僵尸 → 已空
+                    return True
                 return False
             for _ in range(20):
                 if not self.group_alive(pg):
@@ -205,20 +220,26 @@ class Deps:
                 time.sleep(0.25)
         return not self.group_alive(pg)
 
-    def ps_table(self):
-        """{pid: (ppid, pgid, 带环境变量的命令行)}；ps -E 对同 uid 进程可见环境。"""
-        r = subprocess.run(["ps", "-axwwE", "-o", "pid=,ppid=,pgid=,command="], capture_output=True, text=True,
+    @staticmethod
+    def ps_table():
+        """{pid: (ppid, pgid, 带环境变量的命令行)}，不含僵尸（stat 以 Z 开头：已死未回收，杀不了也不必杀）；
+        ps -E 对同 uid 进程可见环境。"""
+        r = subprocess.run(["ps", "-axwwE", "-o", "pid=,ppid=,pgid=,stat=,command="], capture_output=True, text=True,
                            timeout=30)
         out = {}
         for ln in r.stdout.splitlines():
-            f = ln.split(None, 3)
-            if len(f) >= 3 and f[0].isdigit() and f[1].isdigit() and f[2].isdigit():
-                out[int(f[0])] = (int(f[1]), int(f[2]), f[3] if len(f) > 3 else "")
+            f = ln.split(None, 4)
+            if len(f) >= 4 and f[0].isdigit() and f[1].isdigit() and f[2].isdigit():
+                if f[3].startswith("Z"):
+                    continue
+                out[int(f[0])] = (int(f[1]), int(f[2]), f[4] if len(f) > 4 else "")
         return out
 
     def process_tree(self, pid, tag=None):
         """worker 的全部进程：进程组/会话 == pid、环境里带本单 tag（setsid + 父进程已死、被 launchd 收养的也认得出），
-        再沿 ppid 收齐所有后代。永不含 runner 自己、父进程、launchd。"""
+        再沿 ppid 收齐所有后代。永不含 runner 自己、父进程、launchd；pid 是 runner 自己的进程组/会话号时一律不认（返回空）。"""
+        if pid in self.own_ids():
+            return set()
         table = self.ps_table()
         found = set()
         tag_re = re.compile(r"(?:^|\s)" + re.escape(f"{FREEZE_TAG_ENV}={tag}") + r"(?:\s|$)") if tag else None
@@ -244,7 +265,7 @@ class Deps:
             pid = int(pid)
         except (ValueError, TypeError):
             return False
-        if pid <= 1:
+        if pid <= 1 or pid in self.own_ids():  # 不是 worker 自己 start_new_session 建的组/会话 → 拒绝，绝不波及调用者会话
             return False
         seen = set()
         for _ in range(10):

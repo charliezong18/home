@@ -1385,6 +1385,76 @@ class TestSnapshotRealGit(unittest.TestCase):
             except OSError:
                 pass
 
+    def _bg_worker(self, name):
+        """起一个独立会话的 worker：放出后台 sleep 后退出；不 wait（leader 留成僵尸，同生产中丢弃 Popen 对象）。"""
+        import subprocess
+        import time
+        pidf = os.path.join(self.tmp, name)
+        p = subprocess.Popen(["bash", "-c", f"sleep 300 & echo $! > {pidf}; exit 0"], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            if os.path.exists(pidf) and open(pidf).read().strip():
+                break
+            time.sleep(0.05)
+        time.sleep(0.3)  # leader 退出成僵尸
+        return p, int(open(pidf).read())
+
+    def test_freeze_true_when_leader_is_unreaped_zombie(self):
+        """macOS：组里只剩僵尸时 killpg 返回 EPERM；旧实现当成「杀不掉」→ freeze 恒为 False、每单都被阻断。"""
+        import time
+        p, bg = self._bg_worker("z.pid")
+        try:
+            self.assertTrue(R.Deps().freeze(p.pid))
+            time.sleep(0.3)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(bg, 0)
+            self.assertFalse(R.Deps.group_alive(p.pid))
+        finally:
+            for x in (bg,):
+                try:
+                    os.kill(x, 9)
+                except OSError:
+                    pass
+            p.wait(timeout=10)
+
+    def test_freeze_spares_unrelated_process_in_callers_session(self):
+        """调用者会话里的无关 sleep（不是 worker 的组/会话/后代）：freeze 之后必须仍然活着且未被 SIGSTOP。"""
+        import subprocess
+        import time
+        other = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL)  # 同会话、同进程组，非 worker
+        p, bg = self._bg_worker("s.pid")
+        try:
+            self.assertTrue(R.Deps().freeze(p.pid, tag="tk-fix5-spare"))
+            time.sleep(0.3)
+            self.assertIsNone(other.poll())
+            st = subprocess.run(["ps", "-o", "stat=", "-p", str(other.pid)], capture_output=True, text=True).stdout
+            self.assertFalse(st.strip().startswith("T"), st)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(bg, 0)
+        finally:
+            for x in (bg, other.pid):
+                try:
+                    os.kill(x, 9)
+                except OSError:
+                    pass
+            other.wait(timeout=10)
+            p.wait(timeout=10)
+
+    def test_freeze_refuses_callers_own_session_and_group(self):
+        """freeze / kill_group 拿到调用者自己的会话号或进程组号 → 拒绝（False），同会话的进程不受影响。
+        在独立会话的子进程里当「调用者」跑，万一失守也只波及那个子会话。"""
+        import subprocess
+        code = (
+            "import os,sys,subprocess,time,signal\n"
+            f"sys.path.insert(0,{os.path.dirname(os.path.abspath(R.__file__))!r})\n"
+            "import approval_runner as R\n"
+            "s=subprocess.Popen(['sleep','300']); time.sleep(0.2); d=R.Deps()\n"
+            "r=(d.freeze(os.getsid(0)), d.freeze(os.getpgrp()), d.kill_group(os.getpgrp()), d.process_tree(os.getsid(0)))\n"
+            "alive=s.poll() is None; s.kill(); print(repr((r, alive)))\n")
+        out = subprocess.run(["python3", "-c", code], start_new_session=True, capture_output=True, text=True,
+                             timeout=60)
+        self.assertEqual(out.stdout.strip(), repr(((False, False, False, set()), True)), out.stderr)
+
     def test_safe_io_fifo_does_not_hang(self):
         import threading
         root = os.path.join(self.tmp, "out")
