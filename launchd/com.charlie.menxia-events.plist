@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 门下事件常驻消费者（docs/EVENT-LISTENER.md）。模板：由 Hermes 复制到 ~/Library/LaunchAgents/ 并 bootstrap；仓内不自动安装。
+     兜底轮询 com.charlie.menxia-approvals（5 分钟）与 approval_runner cron（10 分钟）不动。 -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.charlie.menxia-events</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/homebrew/bin/python3</string>
+        <string>/Users/charliezong/Developer/home/collectors/event_listener.py</string>
+        <string>--mode</string>
+        <string>run</string>
+    </array>
+    <key>KeepAlive</key>
+    <true/>
+    <key>RunAtLoad</key>
+    <true/>
+    <!-- 进程意外退出后 launchd 至少隔 10 秒再拉起，防止崩溃循环刷日志 -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>WorkingDirectory</key>
+    <string>/Users/charliezong/Developer/home/collectors</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/Users/charliezong/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key>
+        <string>/Users/charliezong</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Users/charliezong/Library/Logs/ai-home/menxia-events.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/charliezong/Library/Logs/ai-home/menxia-events.log</string>
+</dict>
+</plist>

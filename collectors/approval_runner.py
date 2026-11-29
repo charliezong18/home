@@ -21,7 +21,8 @@
 任何阶段连续出错 retry_limit 次 → 杀 worker（若在）→ blocked → 关单，不堵后续单，digest 会报。
 超 wall clock：核对 pid 的命令行属于本单后 killpg（TERM→KILL），再 blocked。
 
-用法：approval_runner.py [--dry-run] [--autoexec-since ISO] [--config PATH]
+用法：approval_runner.py [--dry-run] [--autoexec-since ISO] [--config PATH] [--only KEY]
+  --only：collectors/event_listener.py 收到服务长轮询事件后调用，开新单时只考虑该台账单（docs/EVENT-LISTENER.md）。
 配置：$MENXIA_AUTOEXEC_CONFIG，默认 ~/.config/menxia-approvals/autoexec.json（缺失或 enabled=false → 不干活）。
 急停：touch ~/.local/state/menxia-approvals/AUTOEXEC_PAUSE。
 """
@@ -1581,7 +1582,8 @@ def advance(job, cfg, deps):
     return out
 
 
-def run_once(cfg, deps=None, dry_run=False):
+def run_once(cfg, deps=None, dry_run=False, only=None):
+    """only=台账 key：开新单时只考虑这一张（event_listener 事件触发用）；在办单照常续办，锁 / claim / 日上限不变。"""
     deps = deps or Deps()
     cfg = cfg if "_since" in cfg else normalize_config(cfg)
     if dry_run:
@@ -1604,7 +1606,8 @@ def run_once(cfg, deps=None, dry_run=False):
         if not cur and not cfg["_selftest_ok"]:  # 自检 FAIL：当天不开新单（在办单的收尾照走，派工在 do_dispatch 里挡）
             return selftest_line(st)
         if not cur:
-            for cand in sorted((j for j in jobs.values() if ineligible_reason(j, cfg, jobs) is None
+            for cand in sorted((j for j in jobs.values() if (only is None or j["key"] == only)
+                                and ineligible_reason(j, cfg, jobs) is None
                                 and under_limit(j, jobs, cfg)), key=approved_at):
                 cur = (claim_refresh if is_refresh(cand) else claim)(cand["key"])
                 if cur:
@@ -1661,6 +1664,7 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--autoexec-since")
     ap.add_argument("--config")
+    ap.add_argument("--only", metavar="KEY", help="开新单时只考虑这张台账单（event_listener 用）；在办单照常续办")
     ap.add_argument("--sandbox-selftest", action="store_true",
                     help="真起一个 claude -p 验证沙箱（写 wt 内成功、wt 外 Write/Bash 写失败、外网失败），打印 PASS/FAIL 并记为今天的结果")
     a = ap.parse_args(argv)
@@ -1673,7 +1677,7 @@ def main(argv=None):
         save_json(os.path.join(A.STATE_DIR, "selftest.json"),
                   dict(res, date=now().astimezone().date().isoformat(), at=A.iso(now())))
         return 0 if res["ok"] else 1
-    line = run_once(load_config(a.config, a.autoexec_since), dry_run=a.dry_run)
+    line = run_once(load_config(a.config, a.autoexec_since), dry_run=a.dry_run, only=a.only)
     if line:
         print(line)
     return 0
