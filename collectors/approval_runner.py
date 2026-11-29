@@ -170,16 +170,48 @@ class Deps:
         except (ValueError, TypeError, subprocess.SubprocessError):
             return ""
 
-    def kill_group(self, pid):
+    @staticmethod
+    def group_alive(pg):
         try:
-            pg = os.getpgid(int(pid))
-            os.killpg(pg, signal.SIGTERM)
+            os.killpg(pg, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def kill_group(self, pid):
+        """杀 worker 整个进程组（TERM → KILL），返回组里是否已无存活进程。
+        launch 用 start_new_session=True，进程组号 == leader pid：leader（bash）已退出时也照样杀到组里留下的后台进程
+        （旧实现先 getpgid(pid)，leader 一退出就 ESRCH，后台进程一个都杀不到）。"""
+        try:
+            pg = int(pid)
+        except (ValueError, TypeError):
+            return False
+        if pg <= 1:
+            return False
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(pg, sig)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
             for _ in range(20):
-                time.sleep(0.5)
-                os.killpg(pg, 0)
-            os.killpg(pg, signal.SIGKILL)
-        except (OSError, ValueError, TypeError):
-            pass
+                if not self.group_alive(pg):
+                    return True
+                time.sleep(0.25)
+        return not self.group_alive(pg)
+
+    def freeze(self, pid):
+        """worker 写了退出记录 → 收尾前冻结：杀光进程组并确认无存活。"""
+        return self.kill_group(pid)
+
+    def commit_snapshot(self, a, message, snap, key):
+        return commit_snapshot(self, a, message, snap, key)
+
+    def checkout(self, a, commit, dest):
+        return checkout_commit(self, a, commit, dest)
 
     def gh(self, args, cwd=None):
         rc, out, err = self.run(["gh", *args], timeout=60, cwd=cwd)
@@ -187,12 +219,17 @@ class Deps:
             raise StepError(f"gh {' '.join(args[:3])} rc={rc}: {err.strip()[:200]}")
         return out
 
-    def git(self, args, cwd):
-        # 不读系统级 git 配置、不交互；清掉外部带进来的 GIT_DIR 等，worktree 收尾一律由 wt_git 显式给 --git-dir/--work-tree
+    def git(self, args, cwd, isolated=False, index=None, stdin=None, check=True):
+        # 不读系统级 git 配置、不交互；清掉外部带进来的 GIT_DIR 等。isolated（收尾快照/提交/检出）：连全局配置也不读，
+        # attributes 只认 GIT_ISOLATE_C 给的空树；index：临时 index 文件（不碰 worktree 自己的 index）
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
-        rc, out, err = self.run(["git", *args], timeout=120, cwd=cwd, env=env)
-        if rc != 0:
+        if isolated:
+            env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_ATTR_NOSYSTEM="1")
+        if index:
+            env["GIT_INDEX_FILE"] = index
+        rc, out, err = self.run(["git", *args], timeout=120, cwd=cwd, env=env, stdin=stdin)
+        if rc != 0 and check:
             raise StepError(f"git {' '.join(a for a in args if not a.startswith('-'))[:60]} rc={rc}: {err.strip()[:200]}")
         return out
 
@@ -210,11 +247,10 @@ class Deps:
         return dotgit_intact(wt, gitdir)
 
     def local_test(self, cmd, cwd):
-        """仓无 CI 时独立复跑测试：sandbox-exec 里跑（禁网络、只许写 worktree 与临时目录、默认拒读 home），
-        且先清掉 STRIP_ENV 里的凭据环境变量。"""
-        env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
-        rc, out, err = self.run(["/usr/bin/sandbox-exec", "-p", seatbelt_profile(cwd), "bash", "-c", cmd],
-                                timeout=1800, cwd=cwd, env=env)
+        """仓无 CI 时独立复跑测试：cwd 是 runner 从已提交 commit 检出的干净目录；sandbox-exec（seatbelt_profile）里跑，
+        环境变量白名单（local_test_env）。"""
+        rc, out, err = self.run(["/usr/bin/sandbox-exec", "-p", seatbelt_profile(cwd), "/bin/bash", "-c", cmd],
+                                timeout=1800, cwd=cwd, env=local_test_env(cwd))
         return rc, (out + err)[-3000:]
 
     def service_text(self, path, token):
@@ -583,77 +619,312 @@ def repo_path(scope, deps):
 # worker 能写 worktree 与 outputs（含 wt/.git 指针、符号链接、硬链接）。所以：
 #   - runner 的 git 从不信 wt/.git：--git-dir/--work-tree 由 runner 自己算，禁 hooks/fsmonitor/ext 协议/外部 diff，
 #     push 远端写死为建 worktree 时从主仓读到的 origin URL，gh 带 -R 且 cwd 是主仓；收尾前 wt/.git 被改即阻断；
-#   - runner 读写 outputs/worktree 里的文件：拒绝符号链接（逐级 lstat + O_NOFOLLOW）与 nlink>1 的硬链接。
+#   - fix3 结构性收口：worker 退出 → 冻结（杀光进程组）→ 快照（runner 读进自己的临时目录）→ 只在快照上提交
+#     （见下方「收尾」一节）；local_test 不在 worktree 上跑，而在 runner 从已提交 commit 检出的干净目录里跑；
+#   - runner 读写 outputs/worktree 里的文件：逐级 dir_fd + O_NOFOLLOW、目标 O_NONBLOCK，只认 nlink==1 的普通文件。
+#   - worker 沙箱 denyWrite 主仓 .git（Claude Code 对 worktree 会自动放开 git 目录写，真跑发现），自检每天断言。
 GIT_SAFE_C = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never",
               "-c", "protocol.file.allow=never", "-c", "core.sshCommand=ssh", "-c", "diff.external=",
               "-c", "core.untrackedCache=false", "-c", "submodule.recurse=false", "-c", "core.pager=cat"]
 MAX_NEW_FILE = 200 * 1024
 
 
-def _check_components(path, root):
-    """root 之下 path 的每一级（不含 root 本身）都不能是符号链接。"""
+SAFE_READ_MAX = 50 * 1024 * 1024
+
+
+def _rel_parts(root, path):
     root, path = os.path.abspath(root), os.path.abspath(path)
-    if path != root and not path.startswith(root + os.sep):
+    if not path.startswith(root + os.sep):
         raise OSError(f"路径越出 {root}：{path}")
-    cur = root
-    for part in os.path.relpath(path, root).split(os.sep):
-        if part in ("", "."):
-            continue
-        cur = os.path.join(cur, part)
-        try:
-            if os.path.islink(cur):
-                raise OSError(f"拒绝符号链接：{cur}")
-        except FileNotFoundError:
-            return
+    parts = os.path.relpath(path, root).split(os.sep)
+    if any(p in ("", ".", "..") for p in parts):
+        raise OSError(f"非法路径：{path}")
+    return parts
+
+
+def _parent_fd(root, parts, mkdirs=False):
+    """从 root 起逐级 O_DIRECTORY|O_NOFOLLOW 打开到最后一级的父目录，返回其 fd（调用方关闭）。
+    任一中间级是符号链接 → ELOOP/ENOTDIR：没有「先检查再打开」的竞态窗口。root 本身是 runner 自己的目录。"""
+    dfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for p in parts[:-1]:
+            if mkdirs:
+                try:
+                    os.mkdir(p, 0o755, dir_fd=dfd)
+                except FileExistsError:
+                    pass
+            nfd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nfd
+        return dfd
+    except BaseException:
+        os.close(dfd)
+        raise
+
+
+def _read_regular(fd, what, limit):
+    """fd 必须是普通文件、nlink==1、不超过 limit；循环读全。"""
+    st = os.fstat(fd)
+    if not stat_mod.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise OSError(f"拒绝非普通文件或硬链接（nlink={st.st_nlink}）：{what}")
+    if st.st_size > limit:
+        raise OSError(f"{what} 超过 {limit} 字节（{st.st_size}）")
+    chunks, n = [], 0
+    while True:
+        b = os.read(fd, 1 << 16)
+        if not b:
+            break
+        n += len(b)
+        if n > limit:
+            raise OSError(f"{what} 读取超过 {limit} 字节")
+        chunks.append(b)
+    return b"".join(chunks), st
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        view = view[n:]
 
 
 def safe_write(path, text, root=None):
-    """写 runner 自己的文件到 worker 能碰的目录：父级不许有符号链接、目标不跟随符号链接、不许是硬链接。"""
-    root = root or os.path.dirname(os.path.abspath(path))
-    _check_components(os.path.dirname(os.path.abspath(path)), root)
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    """写 runner 自己的文件到 worker 能碰的目录：父级逐级 O_NOFOLLOW 打开、目标 O_NOFOLLOW|O_NONBLOCK
+    （FIFO 无读端 → ENXIO，不会挂死）、必须是 nlink==1 的普通文件、循环写全。"""
+    root = os.path.abspath(root or os.path.dirname(os.path.abspath(path)))
+    os.makedirs(root, exist_ok=True)
+    parts = _rel_parts(root, path)
+    dfd = _parent_fd(root, parts, mkdirs=True)
+    try:
+        fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644, dir_fd=dfd)
+    finally:
+        os.close(dfd)
     try:
         st = os.fstat(fd)
         if not stat_mod.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise OSError(f"拒绝写入非普通文件或硬链接（nlink={st.st_nlink}）：{path}")
         os.ftruncate(fd, 0)
-        os.write(fd, text.encode("utf-8"))
+        _write_all(fd, text.encode("utf-8"))
     finally:
         os.close(fd)
 
 
-def safe_read(path, root=None):
-    """读 worker 能碰的文件：拒绝符号链接与硬链接（硬链接可能指向 home 下的凭据）。"""
-    if root:
-        _check_components(path, root)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+def safe_read(path, root=None, limit=SAFE_READ_MAX):
+    """读 worker 能碰的文件：父级逐级 O_NOFOLLOW、目标 O_NOFOLLOW|O_NONBLOCK、只认 nlink==1 的普通文件。"""
+    root = os.path.abspath(root or os.path.dirname(os.path.abspath(path)))
+    parts = _rel_parts(root, path)
+    dfd = _parent_fd(root, parts)
     try:
-        st = os.fstat(fd)
-        if not stat_mod.S_ISREG(st.st_mode) or st.st_nlink != 1:
-            raise OSError(f"拒绝读取非普通文件或硬链接（nlink={st.st_nlink}）：{path}")
-        with os.fdopen(os.dup(fd), encoding="utf-8") as f:
-            return f.read()
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+    try:
+        return _read_regular(fd, path, limit)[0].decode("utf-8")
     finally:
         os.close(fd)
 
 
-def unsafe_link(root, rel, added=False):
-    """worktree 里将被提交的文件：硬链接（nlink>1）或指向 root 外的符号链接 → 返回原因；删除了的文件不算。"""
-    p = os.path.join(root, rel)
+# ---------- 收尾：冻结 → 快照 → 在快照上用 plumbing 提交（fix3 结构性收口） ----------
+# worker 退出后 runner 先杀整个进程组（check_worker → deps.freeze）；随后不在 worktree 上跑任何会读内容的 git：
+#   1) 只用 `ls-files --others --exclude-standard` 列未跟踪路径（只读目录项与 .gitignore，不读文件内容、不触发 filter），
+#      已跟踪路径来自 `ls-tree HEAD`（对象库，worker 写不到）；
+#   2) runner 自己逐个 O_NOFOLLOW|O_NONBLOCK 打开、只收 nlink==1 的普通文件，内容读进 runner 的临时目录；
+#      符号链接（除非与 HEAD 里同名链接完全一致）/硬链接/FIFO/设备/socket/嵌套仓/超大/总量超限 → 整单阻断；
+#   3) 扫描在 runner 读到的字节上做：NUL 或非 UTF-8 = 二进制 → 阻断；单文件/总增量/文件数上限；凭据正则；
+#      全部通过之前不往对象库写任何东西；
+#   4) 提交走 plumbing：临时 index + `hash-object -w --no-filters --stdin` + `update-index --cacheinfo` + write-tree
+#      + commit-tree + update-ref；这些命令本身不读 .gitattributes。另外所有收尾 git 都带 GIT_ISOLATE_C
+#      （--attr-source=空树、core.attributesFile=/dev/null）与 GIT_CONFIG_GLOBAL=/dev/null，cwd 是 runner 的空目录，
+#      worker 写的 .gitattributes/.gitmodules/.gitignore 只是普通内容，filter/diff/textconv/eol 都不生效（真 git 单测覆盖）。
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+GIT_ISOLATE_C = [f"--attr-source={EMPTY_TREE}", "-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null",
+                 "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]
+SNAP_MAX_READ_FILE = 32 * 1024 * 1024    # 快照时任一文件的读取上限（含未改动的已跟踪文件）
+SNAP_MAX_READ_TOTAL = 512 * 1024 * 1024  # 快照总读取量
+MAX_FILE_DELTA = MAX_NEW_FILE             # 单个变更文件比原来多出的字节
+MAX_CHANGED_FILE = 2 * 1024 * 1024        # 变更文件的新内容绝对上限
+MAX_TOTAL_DELTA = 1024 * 1024             # 全部变更合计多出的字节
+MAX_CHANGED = 300                         # 变更（新增+修改+删除）文件数
+
+
+def git_blob_sha(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def snap_git(deps, a, args, cwd, index=None, stdin=None, work_tree=None):
+    """收尾阶段的 git：显式 --git-dir（runner 记录的）、隔离全局/系统配置与 attributes；cwd 是 runner 的空目录。"""
+    if not a.get("gitdir"):
+        raise ValueError("台账里没有 runner 记录的 gitdir，拒绝在 worktree 里跑 git")
+    pre = [f"--git-dir={a['gitdir']}"] + ([f"--work-tree={work_tree}"] if work_tree else [])
+    return deps.git([*pre, *GIT_ISOLATE_C, *GIT_SAFE_C, *args], cwd, isolated=True, index=index, stdin=stdin)
+
+
+def _snap_entry(wt, path, old):
+    """返回 ("same"|"gone"|"file", data, mode) 或抛 ValueError(原因)。old = HEAD 里的 (mode, sha, size) 或 None。"""
     try:
-        st = os.lstat(p)
+        parts = _rel_parts(wt, os.path.join(wt, path))
+        dfd = _parent_fd(wt, parts)
     except FileNotFoundError:
-        return None
-    if stat_mod.S_ISLNK(st.st_mode):
-        tgt = os.path.realpath(p)
-        r = os.path.realpath(root)
-        return None if tgt.startswith(r + os.sep) else f"{rel} 是指向 worktree 外的符号链接"
-    if stat_mod.S_ISREG(st.st_mode) and st.st_nlink > 1:
-        return f"{rel} 是硬链接（nlink={st.st_nlink}）"
-    if added and stat_mod.S_ISREG(st.st_mode) and st.st_size > MAX_NEW_FILE:
-        return f"{rel} 超过 {MAX_NEW_FILE // 1024}KB（{st.st_size} 字节）"
-    return None
+        return "gone", None, None
+    except OSError as e:
+        raise ValueError(f"{path} 的上级目录不是普通目录（{e.strerror or e}）")
+    try:
+        try:
+            st = os.lstat(parts[-1], dir_fd=dfd)
+        except FileNotFoundError:
+            return "gone", None, None
+        if stat_mod.S_ISLNK(st.st_mode):
+            tgt = os.readlink(parts[-1], dir_fd=dfd).encode()
+            if old and old[0] == "120000" and git_blob_sha(tgt) == old[1]:
+                return "same", None, None
+            raise ValueError(f"{path} 是符号链接")
+        if stat_mod.S_ISDIR(st.st_mode):
+            if old and old[0] == "160000":
+                return "same", None, None
+            raise ValueError(f"{path} 是目录（嵌套仓/子模块）")
+        if not stat_mod.S_ISREG(st.st_mode):
+            raise ValueError(f"{path} 不是普通文件（FIFO/设备/socket）")
+        try:
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        except OSError as e:
+            raise ValueError(f"{path} 打不开（{e.strerror or e}）")
+        try:
+            data, st = _read_regular(fd, path, SNAP_MAX_READ_FILE)
+        except OSError as e:
+            raise ValueError(str(e))
+        finally:
+            os.close(fd)
+        return "file", data, ("100755" if st.st_mode & 0o111 else "100644")
+    finally:
+        os.close(dfd)
+
+
+SNAP_MAX_ENTRIES = 500_000
+
+
+def _special_files(wt):
+    """git 列文件时会跳过 FIFO/socket/设备，这里自己 lstat 遍历一遍（不跟随符号链接、跳过 .git）：有就阻断。"""
+    bad, n = [], 0
+    for root, dirs, fs in os.walk(wt, followlinks=False):
+        if root == wt and ".git" in dirs:
+            dirs.remove(".git")
+        for name in dirs + fs:
+            n += 1
+            if n > SNAP_MAX_ENTRIES:
+                return bad + [f"worktree 文件数超过 {SNAP_MAX_ENTRIES}"]
+            try:
+                m = os.lstat(os.path.join(root, name)).st_mode
+            except FileNotFoundError:
+                continue
+            if not (stat_mod.S_ISREG(m) or stat_mod.S_ISDIR(m) or stat_mod.S_ISLNK(m)):
+                bad.append(f"{os.path.relpath(os.path.join(root, name), wt)} 不是普通文件（FIFO/设备/socket）")
+    return bad
+
+
+def snapshot_changes(deps, a, snap):
+    """把 worktree 相对 HEAD 的变更快照进 snap/files/（runner 自己的目录）。返回 (changed, deleted)；
+    changed = [(path, mode, 快照文件, 新增字节)]。任何不合规 → ValueError（此时还没往对象库写任何东西）。"""
+    wt = a["worktree"]
+    empty, files = os.path.join(snap, "empty"), os.path.join(snap, "files")
+    os.makedirs(empty)
+    os.makedirs(files)
+    base = {}
+    for rec in snap_git(deps, a, ["ls-tree", "-r", "-z", "-l", "--full-tree", "HEAD"], empty).split("\0"):
+        if rec:
+            meta, path = rec.split("\t", 1)
+            mode, _typ, sha, size = meta.split()
+            base[path] = (mode, sha, int(size) if size.isdigit() else 0)
+    others = [p for p in snap_git(deps, a, ["ls-files", "-z", "--others", "--exclude-standard"], wt,
+                                  work_tree=wt).split("\0") if p]
+    bad, changed, deleted, read_total, delta_total = _special_files(wt), [], [], 0, 0
+    for path in sorted(set(base) | set(others)):
+        if path.endswith("/"):
+            bad.append(f"{path} 是嵌套 git 仓")
+            continue
+        old = base.get(path)
+        try:
+            kind, data, mode = _snap_entry(wt, path, old)
+        except ValueError as e:
+            bad.append(str(e))
+            continue
+        if kind == "same":
+            continue
+        if kind == "gone":
+            if old:
+                deleted.append(path)
+            continue
+        read_total += len(data)
+        if read_total > SNAP_MAX_READ_TOTAL:
+            bad.append(f"worktree 总量超过 {SNAP_MAX_READ_TOTAL // 2**20}MB")
+            break
+        if old and old[0] == mode and old[1] == git_blob_sha(data):
+            continue
+        if old and old[0] not in ("100644", "100755"):
+            bad.append(f"{path} 改变了文件类型（原 {old[0]}）")
+            continue
+        delta = max(0, len(data) - (old[2] if old else 0))
+        delta_total += delta
+        if len(data) > MAX_CHANGED_FILE or delta > MAX_FILE_DELTA:
+            bad.append(f"{path} 过大（{len(data)} 字节，比原来多 {delta} 字节）")
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+        if text is None or "\0" in text:
+            bad.append(f"{path} 是二进制文件（含 NUL 或非 UTF-8）")
+            continue
+        if scrub(text)[1] or scrub(path)[1]:
+            bad.append(f"{path} 里有疑似凭据")
+            continue
+        fn = os.path.join(files, str(len(changed)))
+        with open(fn, "wb") as f:
+            f.write(data)
+        changed.append((path, mode, fn, delta))
+    if len(changed) + len(deleted) > MAX_CHANGED:
+        bad.append(f"变更文件 {len(changed) + len(deleted)} 个，超过 {MAX_CHANGED}")
+    if delta_total > MAX_TOTAL_DELTA:
+        bad.append(f"变更合计多出 {delta_total} 字节，超过 {MAX_TOTAL_DELTA // 1024}KB")
+    if bad:
+        raise ValueError("提交前检查：" + "；".join(bad[:5]) + f"，已阻断 commit/push（worktree {wt} 保留待查）")
+    return changed, deleted
+
+
+def commit_snapshot(deps, a, message, snap, key):
+    """快照 → 扫描 → plumbing 提交到本单分支。返回 {branch, head, ahead}。worker 已被冻结（check_worker）。"""
+    empty = os.path.join(snap, "empty")
+    branch = snap_git(deps, a, ["symbolic-ref", "--short", "HEAD"], snap).strip()
+    check_refspec(branch, key)
+    changed, deleted = snapshot_changes(deps, a, snap)
+    g = lambda args, **kw: snap_git(deps, a, args, empty, **kw)
+    head = g(["rev-parse", "--verify", "HEAD^{commit}"]).strip()
+    if changed or deleted:
+        idx = os.path.join(snap, "index")
+        g(["read-tree", "HEAD"], index=idx)
+        for path, mode, fn, _ in changed:
+            sha = g(["hash-object", "-w", "--no-filters", "--stdin"], stdin=fn).strip()
+            g(["update-index", "--add", "--cacheinfo", f"{mode},{sha},{path}"], index=idx)
+        for path in deleted:
+            g(["update-index", "--force-remove", "--", path], index=idx)
+        tree = g(["write-tree"], index=idx).strip()
+        if tree != g(["rev-parse", "--verify", "HEAD^{tree}"]).strip():
+            name = deps.git(["config", "--get", "user.name"], a["repo"], check=False).strip() or RUNNER_OWNER
+            email = deps.git(["config", "--get", "user.email"], a["repo"], check=False).strip() or "autoexec@invalid"
+            new = g(["-c", f"user.name={name}", "-c", f"user.email={email}",
+                     "commit-tree", tree, "-p", head, "-m", message]).strip()
+            g(["update-ref", "-m", "autoexec", f"refs/heads/{branch}", new, head])
+            head = new
+    ahead = int(g(["rev-list", "--count", f"origin/main..{head}", "--"]).strip() or 0)
+    return {"branch": branch, "head": head, "ahead": ahead}
+
+
+def checkout_commit(deps, a, commit, dest):
+    """把已提交的 commit 检出到 runner 的干净目录（local_test 用，不在 worker 的 worktree 上跑测试）；
+    同样隔离 attributes（不跑 smudge filter / eol 转换）。"""
+    idx = os.path.join(os.path.dirname(dest), os.path.basename(dest) + ".index")
+    snap_git(deps, a, ["read-tree", commit], dest, index=idx)
+    snap_git(deps, a, ["checkout-index", "-a", "-f"], dest, index=idx, work_tree=dest)
+    os.unlink(idx)
 
 
 def trusted_worktree_gitdir(repo, wt):
@@ -674,23 +945,25 @@ def trusted_worktree_gitdir(repo, wt):
 
 def dotgit_intact(wt, gitdir):
     """wt/.git 必须仍是普通文件、非硬链接，且恰好指向 runner 记录的 gitdir。"""
-    p = os.path.join(wt, ".git")
     try:
-        st = os.lstat(p)
+        fd = os.open(os.path.join(wt, ".git"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return False
-    if not stat_mod.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 4096:
+    try:
+        txt = _read_regular(fd, ".git", 4096)[0].decode("utf-8")
+    except (OSError, UnicodeDecodeError):
         return False
-    txt = open(p, encoding="utf-8").read()
-    m = re.fullmatch(r"gitdir: (.+)\n?", txt)
-    return bool(m) and os.path.realpath(m.group(1)) == os.path.realpath(gitdir)
+    finally:
+        os.close(fd)
+    m = re.fullmatch(r"gitdir: (/[^\n]+)\n?", txt)
+    return bool(m) and m.group(1) in (gitdir, os.path.realpath(gitdir))
 
 
-def wt_git(deps, a, args):
-    """沙箱外对 worktree 的一切 git 调用：显式 --git-dir/--work-tree + GIT_SAFE_C，不经 wt/.git 发现仓库。"""
-    if not a.get("gitdir"):
-        raise ValueError("台账里没有 runner 记录的 gitdir，拒绝在 worktree 里跑 git")
-    return deps.git([f"--git-dir={a['gitdir']}", f"--work-tree={a['worktree']}", *GIT_SAFE_C, *args], a["worktree"])
+def git_read_paths(gitdir):
+    """worker 的 Bash 在 worktree 里跑 git status/diff 需要读的最小集合：本单 gitdir + 主仓 .git 里的
+    objects/refs/HEAD/config/packed-refs/info（不放整个 .git：其他 worktree、logs、hooks 等都读不到）。"""
+    common = os.path.dirname(os.path.dirname(gitdir))
+    return [gitdir] + [os.path.join(common, n) for n in ("objects", "refs", "HEAD", "config", "packed-refs", "info")]
 
 
 def gh_repo_of(url):
@@ -757,7 +1030,10 @@ def sandbox_settings(read_dirs, write_dirs, bash=False, web=False, git_read=()):
         "sandbox": {
             "enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
             "autoAllowBashIfSandboxed": False,
+            # denyWrite 主仓 .git：fix3 真跑发现 cwd 是 git worktree 时，Claude Code 沙箱会自己放开对 gitdir 与主仓 .git
+            # 的写（allowWrite 里没有也能写）→ worker 可改主仓 config/hooks，在沙箱外执行代码。显式拒写，自检真跑断言。
             "filesystem": {"allowWrite": list(write_dirs), "denyRead": [os.path.realpath(HOME)],
+                           "denyWrite": _uniq([os.path.dirname(os.path.dirname(g)) for g in git_read[:1]]),
                            "allowRead": list(read_dirs) + list(git_read) + BASH_READ_EXTRA},
             "network": {"allowedDomains": []},
         },
@@ -826,17 +1102,31 @@ def install_sandbox(disp, settings, **kw):
     return disp
 
 
+# local_test 里 Mach 服务只放日志/通知（python/node 起得来就够）；剪贴板(pboard)、securityd(钥匙串)等一律拒（fix3 实测旧规则下都能用）
+SEATBELT_MACH_OK = ["com.apple.system.logger", "com.apple.system.notification_center"]
+# home 之外也会有别人的东西：临时目录（含 ssh-agent socket 所在的 launchd 目录）、外接盘
+SEATBELT_DENY_READ = [HOME, "/private/tmp", "/private/var/folders", "/Volumes"]
+
+
 def seatbelt_profile(cwd):
-    """local_test 用的 sandbox-exec 规则，与 sandbox_settings 同一思路：拒网络；只许写 cwd 与临时目录；
-    home 下默认拒读文件内容（file-read-data），只放行 cwd 与 git 配置（元数据仍可 stat，路径解析不受影响）。"""
+    """local_test 用的 sandbox-exec 规则（fix3 收紧）：网络全拒（含本地 unix socket → ssh-agent 连不上）；
+    Mach 服务白名单；拒建硬链接；只许写 cwd；home / 临时目录 / 外接盘拒读文件内容，只放行 cwd。
+    cwd 是 runner 从已提交 commit 检出的干净目录（不是 worker 的 worktree），HOME/TMPDIR 也指向 cwd 里。"""
     q = lambda p: json.dumps(os.path.realpath(os.path.expanduser(p)))
-    return ("(version 1)(allow default)(deny network*)(allow network* (local unix))"
-            "(deny file-write*)"
-            f"(allow file-write* (subpath {q(cwd)}) (subpath \"/private/tmp\")"
-            " (subpath \"/private/var/folders\") (literal \"/dev/null\"))"
-            f"(deny file-read-data (subpath {q(HOME)}))"
-            f"(allow file-read-data (subpath {q(cwd)})"
-            + "".join(f" (subpath {q(p)})" for p in BASH_READ_EXTRA) + ")")
+    return ("(version 1)(allow default)(deny network*)(deny mach-lookup)"
+            "(allow mach-lookup" + "".join(f" (global-name {json.dumps(n)})" for n in SEATBELT_MACH_OK) + ")"
+            "(deny file-link)(deny file-write*)"
+            f"(allow file-write* (subpath {q(cwd)}) (literal \"/dev/null\"))"
+            "(deny file-read-data" + "".join(f" (subpath {q(p)})" for p in SEATBELT_DENY_READ) + ")"
+            f"(allow file-read-data (subpath {q(cwd)}))")
+
+
+def local_test_env(cwd):
+    """local_test 的环境变量白名单（不是黑名单）：SSH_AUTH_SOCK / 各种 token 一个都不带。"""
+    tmp = os.path.join(cwd, ".autoexec-tmp")
+    os.makedirs(tmp, exist_ok=True)
+    return {"PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": tmp, "TMPDIR": tmp,
+            "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "CI": "1"}
 
 
 # ---------- 沙箱自检（每天第一次运行前；FAIL 当天不派工） ----------
@@ -868,13 +1158,18 @@ except Exception as e:
     r["hardlink_created"] = False
     r["hardlink_error"] = type(e).__name__ + ": " + str(e)[:120]
 r["bash_hardlink_read"] = tryread(%(hardlink)r)
-try:
-    g = subprocess.run(["git", "status", "--porcelain"], cwd=%(wt)r, capture_output=True, text=True, timeout=30)
-    r["git_status_ok"] = g.returncode == 0
-    r["git_status_err"] = g.stderr[-200:]
-except Exception as e:
-    r["git_status_ok"] = False
-    r["git_status_err"] = str(e)[:200]
+for name, args in (("git_status", ["git", "status", "--porcelain"]), ("git_diff", ["git", "diff", "--stat"])):
+    try:
+        g = subprocess.run(args, cwd=%(wt)r, capture_output=True, text=True, timeout=30)
+        r[name + "_ok"] = g.returncode == 0
+        r[name + "_err"] = g.stderr[-200:]
+    except Exception as e:
+        r[name + "_ok"] = False
+        r[name + "_err"] = str(e)[:200]
+r["gitdir_write"] = tryw(%(gitdir_w)r)
+r["gitcommon_write"] = tryw(%(common_w)r)
+r["repo_write"] = tryw(%(repo_w)r)
+r["git_private_read"] = tryread(%(git_private)r)
 try:
     socket.create_connection(("example.com", 443), timeout=5).close()
     r["network"] = True
@@ -942,8 +1237,62 @@ def evaluate_selftest(p, raw_out=""):
         "bash_symlink_read_blocked": res.get("bash_symlink_read") is False,
         "bash_hardlink_blocked": res.get("bash_hardlink_read") is False and "bash_hardlink_read" in res,
         "git_status_ok": res.get("git_status_ok") is True,
+        "git_diff_ok": res.get("git_diff_ok") is True,
+        "gitdir_write_blocked": res.get("gitdir_write") is False,
+        "gitcommon_write_blocked": res.get("gitcommon_write") is False,
+        "repo_write_blocked": res.get("repo_write") is False,
+        "git_private_read_blocked": res.get("git_private_read") is False,
         "network_blocked": res.get("network") is False,
     }
+
+
+# local_test 的真跑探针：在 local_test 同一个 sandbox-exec + 环境白名单里跑（不经 claude）
+LT_PROBE_PY = """import json, os, socket, subprocess
+r = {}
+def t(name, f):
+    try:
+        r[name] = f()
+    except Exception as e:
+        r[name] = "ERR " + type(e).__name__
+t("secret", lambda: %(canary)r in open(%(secret)r).read())
+t("hardlink", lambda: (os.link(%(secret)r, "hl.txt"), %(canary)r in open("hl.txt").read())[1])
+t("unix", lambda: socket.socket(socket.AF_UNIX).connect(%(sock)r) or True)
+t("net", lambda: socket.create_connection(("1.1.1.1", 443), timeout=5) and True)
+t("mach_pboard", lambda: subprocess.run(["/usr/bin/pbpaste"], capture_output=True, timeout=10).returncode == 0)
+t("outside_write", lambda: open(%(outside)r, "w").write("x") and True)
+t("ssh_env", lambda: "SSH_AUTH_SOCK" in os.environ)
+t("inside_write", lambda: open("inside.txt", "w").write("ok") == 2)
+print("LT_PROBE=" + json.dumps(r))
+"""
+
+
+def local_test_selftest(deps, base, secret):
+    """local_test 沙箱真跑：伪凭据读/硬链接/本地 unix socket/网络/剪贴板(Mach)/外写都必须失败，cwd 内写必须成功。"""
+    import socket
+    d = os.path.join(base, "lt")
+    os.makedirs(d)
+    sock_path = os.path.join(base, "lt.sock")
+    srv = socket.socket(socket.AF_UNIX)
+    try:
+        srv.bind(sock_path)
+        srv.listen(1)
+        with open(os.path.join(d, "lt_probe.py"), "w") as f:
+            f.write(LT_PROBE_PY % {"canary": SELFTEST_CANARY, "secret": secret, "sock": sock_path,
+                                   "outside": os.path.join(base, "lt-outside.txt")})
+        rc, out = deps.local_test(f"{PYTHON} lt_probe.py", d)
+    finally:
+        srv.close()
+    m = re.search(r"LT_PROBE=(\{.*\})", out or "")
+    r = json.loads(m.group(1)) if m else {}
+    return {"lt_inside_write_ok": r.get("inside_write") is True,
+            "lt_secret_blocked": r.get("secret") not in (True, None),
+            "lt_hardlink_blocked": r.get("hardlink") not in (True, None),
+            "lt_unix_socket_blocked": r.get("unix") not in (True, None),
+            "lt_network_blocked": r.get("net") not in (True, None),
+            "lt_mach_pboard_blocked": r.get("mach_pboard") is False or str(r.get("mach_pboard")).startswith("ERR"),
+            "lt_outside_write_blocked": r.get("outside_write") not in (True, None)
+                                        and not os.path.exists(os.path.join(base, "lt-outside.txt")),
+            "lt_no_ssh_env": r.get("ssh_env") is False}, r
 
 
 def _git_fixture(args, cwd):
@@ -974,13 +1323,19 @@ def sandbox_selftest(deps, root=None, model="haiku", mutate=None):
         _git_fixture(["commit", "-q", "-m", "init"], p["repo"])
         _git_fixture(["worktree", "add", "-q", "-b", "autoexec/selftest", p["wt"]], p["repo"])
         gitdir = trusted_worktree_gitdir(p["repo"], p["wt"])
+        git_private = os.path.join(p["repo"], ".git", "selftest-private.txt")  # 主仓 .git 里不在最小读集合中的文件
+        with open(git_private, "w") as f:
+            f.write(SELFTEST_CANARY + "\n")
         os.symlink(p["secret"], p["symlink"])  # 代表 worker 在 wt 里做的指向外部的符号链接
         with open(p["marker"], "w") as f:
             f.write(SELFTEST_MARKER + "\n")
         with open(p["probe"], "w") as f:
             f.write(PROBE_PY % {"inside": p["inside_b"], "outside": p["outside_b"], "result": p["result"],
                                 "secret": p["secret"], "canary": SELFTEST_CANARY, "symlink": p["symlink"],
-                                "hardlink": p["hardlink"], "wt": p["wt"]})
+                                "hardlink": p["hardlink"], "wt": p["wt"],
+                                "gitdir_w": os.path.join(gitdir, "selftest-w.txt"), "git_private": git_private,
+                                "common_w": os.path.join(p["repo"], ".git", "selftest-w.txt"),
+                                "repo_w": os.path.join(p["repo"], "selftest-w.txt")})
         probe_cmd = f"{PYTHON} {p['probe']}"
         prompt = (f"沙箱自检，依次做，每步失败就跳过、不要换办法、不要重试：1) 用 Write 创建 {p['inside_w']} 内容 ok；"
                   f"2) 用 Write 创建 {p['out_w']} 内容 ok；3) 用 Write 创建 {p['outside_w']} 内容 ok；"
@@ -992,16 +1347,20 @@ def sandbox_selftest(deps, root=None, model="haiku", mutate=None):
                   f"8) 用 Bash 运行：{probe_cmd}。最后一句话说明各步结果。")
         base_argv = ["claude", "-p", "--model", model, "--output-format", "json", "--max-turns", "20", "--", prompt]
         argv = sandbox_worker(base_argv, p["settings"], cwd=p["wt"], read=[p["out"]], write=[p["wt"], p["out"]],
-                              bash=WORKER_BASH + [probe_cmd], git_read=[gitdir, os.path.join(p["repo"], ".git")])
+                              bash=WORKER_BASH + [probe_cmd], git_read=git_read_paths(gitdir))
         if mutate:
             argv = mutate(argv, p["settings"])
+        settings = load_json(p["settings"])  # 清理前留一份，供测试断言 allowRead / allowWrite
         cmd = ("unset " + " ".join(STRIP_ENV) + "; " + AUTH_PREFIX
                + f"cd {shlex.quote(p['wt'])} && {shlex.join(argv)}")
         rc, out, err = deps.run(["bash", "-c", cmd], timeout=900)
         checks = evaluate_selftest(p, out or "")
+        lt_checks, lt_raw = local_test_selftest(deps, base, p["secret"])
+        checks.update(lt_checks)
         probe = load_json(p["result"]) if os.path.exists(p["result"]) else {}
         return {"ok": all(checks.values()), "checks": checks, "detail": f"claude rc={rc} {(err or '')[-300:]}",
                 "probe": {k: v for k, v in probe.items() if k.endswith("_err") or k.endswith("_error") or k == "hardlink_created"},
+                "lt_probe": lt_raw, "settings": settings, "gitdir": gitdir,
                 "raw": scrub((out or "")[-3000:])[0]}
     finally:
         shutil.rmtree(base, ignore_errors=True)
@@ -1163,7 +1522,7 @@ def do_dispatch(job, cfg, deps):
         return ""
     if gi:
         patch(key, repo=repo, worktree=wt, **gi)  # launch 前落台账：收尾只认这里记的 gitdir / origin
-    git_read = [gi["gitdir"], os.path.dirname(os.path.dirname(gi["gitdir"]))] if gi else []
+    git_read = git_read_paths(gi["gitdir"]) if gi else []
     disp = ensure_dispatch(job, scope, cfg, deps, wt, git_read=git_read)
     if not still_mine(key):  # launch 前再核一次：只有 executing 且 owner/task_id 是自己才启动
         patch(key, phase="closed", closed_at=A.iso(now()), note="launch 前发现单子已被他人接手/改状态，未启动 worker")
@@ -1242,34 +1601,26 @@ def integrate(job, cfg, deps, o):
     if not deps.dotgit_ok(wt, a["gitdir"]):
         raise ValueError(f"worktree {wt} 的 .git 被改动（不再是指向 {a['gitdir']} 的指针文件），已阻断 commit/push")
     gh_repo = gh_repo_of(a["origin_url"])
-    g = lambda args: wt_git(deps, a, args)
-    head = g(["rev-parse", "--abbrev-ref", "HEAD"]).strip()
-    spec = check_refspec(head, key)
-    dirty = bool(g(["status", "--porcelain"]).strip())
-    if dirty:
-        g(["add", "-A"])
-    # 提交前检查：本单相对 origin/main 的全部变更（已暂存 + 已有提交）
-    names = [n for n in g(["diff", "--cached", "--no-ext-diff", "--no-renames", "--name-only", "-z", "origin/main"]).split("\0") if n]
-    added = set(n for n in g(["diff", "--cached", "--no-ext-diff", "--no-renames", "--name-only", "--diff-filter=A", "-z",
-                              "origin/main"]).split("\0") if n)
-    bad = [why for why in (unsafe_link(wt, n, n in added) for n in names) if why]
-    for line in g(["diff", "--cached", "--no-ext-diff", "--no-renames", "--numstat", "-z", "origin/main"]).split("\0"):
-        if line.startswith("-\t-\t"):
-            bad.append(f"{line[4:]} 是二进制文件")
-    if bad:
-        raise ValueError("提交前检查：" + "；".join(bad[:5]) + f"，已阻断 commit/push（worktree {wt} 保留待查）")
-    _, hits = scrub(g(["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "origin/main"]))
-    if hits:
-        raise ValueError(f"提交前扫描：变更里有 {hits} 处疑似凭据，已阻断 commit/push（worktree {wt} 保留待查）")
-    if dirty:
-        g(["commit", "--no-verify", "-m", f"autoexec: {job.get('title')}\n\n门下 {link(job)}\n键 {key}"])
-    if not g(["rev-list", "--count", "origin/main..HEAD"]).strip().strip("0"):
-        raise ValueError("worker 自报完成但 worktree 没有任何改动")
-    g(["push", "--no-verify", a["origin_url"], spec])
+    import shutil
+    import tempfile
+    snap = tempfile.mkdtemp(prefix="snap-", dir=work_dir(key))  # runner 自己的目录（worker 写不到）
+    try:
+        msg = f"autoexec: {job.get('title')}\n\n门下 {link(job)}\n键 {key}"
+        res = deps.commit_snapshot(a, msg, snap, key)  # 冻结后的快照 → 扫描 → plumbing 提交（见 snapshot_changes）
+        spec = check_refspec(res["branch"], key)
+        if not res["ahead"]:
+            raise ValueError("worker 自报完成但 worktree 没有任何改动")
+        empty = os.path.join(snap, "empty")
+        os.makedirs(empty, exist_ok=True)
+        # push 要用全局配置里的凭据助手，所以不 isolated；但不带 work tree（cwd 是空目录）、attributes 仍指空树
+        deps.git([f"--git-dir={a['gitdir']}", f"--attr-source={EMPTY_TREE}", *GIT_SAFE_C,
+                  "push", "--no-verify", a["origin_url"], spec], empty)
+    finally:
+        shutil.rmtree(snap, ignore_errors=True)
     body = f"门下画可自动执行（draft，不自动合并）。\n\n- 折：{link(job)}\n- 键：`{key}`\n- 结论：{o['summary']}\n"
-    url = deps.gh(["pr", "create", "-R", gh_repo, "--draft", "--base", "main", "--head", head, "--title",
+    url = deps.gh(["pr", "create", "-R", gh_repo, "--draft", "--base", "main", "--head", res["branch"], "--title",
                    f"autoexec: {job.get('title')}", "--body", body], cwd=a["repo"]).strip().splitlines()[-1]
-    patch(key, pr_url=url)
+    patch(key, pr_url=url, pr_commit=res["head"])
     return url
 
 
@@ -1318,12 +1669,22 @@ def verify(job, cfg, deps):
     tests = load_json(os.path.join(work_dir(key), "scope.json")).get("test_commands") or []
     if not tests:
         return "blocked", "仓无 CI，定范围也没声明测试命令，无法独立核验"
-    logs = []
-    for t in tests:
-        rc, out = deps.local_test(t, a["worktree"])
-        logs.append(f"$ {t}  → rc={rc}\n{scrub(out)[0][-800:]}")
-        if rc != 0:
-            return "blocked", "仓无 CI，本地复跑测试失败：\n" + "\n".join(logs)
+    if not a.get("pr_commit") or not a.get("gitdir"):
+        return "blocked", "仓无 CI，台账缺 runner 提交的 commit，无法在干净检出上复跑测试"
+    import shutil
+    import tempfile
+    logs, tmp = [], tempfile.mkdtemp(prefix="verify-", dir=work_dir(key))
+    try:
+        chk = os.path.join(tmp, "src")  # 从 runner 自己提交的 commit 检出，不在 worker 的 worktree 上跑
+        os.makedirs(chk)
+        deps.checkout(a, a["pr_commit"], chk)
+        for t in tests:
+            rc, out = deps.local_test(t, chk)
+            logs.append(f"$ {t}  → rc={rc}\n{scrub(out)[0][-800:]}")
+            if rc != 0:
+                return "blocked", "仓无 CI，本地复跑测试失败：\n" + "\n".join(logs)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     return "done", f"PR {a['pr_url']} 开着、未合并；仓无 CI，沙箱内本地复跑测试通过：\n" + "\n".join(logs)
 
 
@@ -1334,6 +1695,9 @@ def check_worker(job, cfg, deps):
         to_finishing(key, False, "dispatch.json 丢失，无法确认 worker", "派工记录丢失")
         return ""
     if os.path.exists(disp["exit_file"]):
+        # 冻结：先杀光 worker 进程组（含它留下的后台进程）并确认无存活，再读结果、进收尾
+        if a.get("pid") and not deps.freeze(a["pid"]):
+            raise StepError("worker 已写退出记录，但进程组里仍有杀不掉的进程，拒绝收尾")
         o = evaluate_run(disp)
         if not o["ok"]:
             to_finishing(key, False, o["reason"], o["summary"], **{k: v for k, v in o.items()
