@@ -57,7 +57,7 @@ sleep 1  # 让 listener 进入下一次长轮询
 T0=$(python3 -c 'import time; print(time.time())')
 REQ="$(curl -fsS -X POST "$BASE/api/v1/reviews/$RID/refresh-requests" -H "Authorization: Bearer $USER_TOKEN" \
   -H 'Content-Type: application/json' --data '{}' | jget '["request_id"]')"
-echo "== 已发 refresh 请求 $REQ，计时……"
+echo "== 已发 refresh 请求 ${REQ}，计时……"
 STATUS=queued
 while :; do
   NOW=$(python3 -c 'import time; print(time.time())')
