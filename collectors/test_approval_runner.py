@@ -882,5 +882,25 @@ class TestDigest(Base):
         self.assertNotIn("/Users/", out)
 
 
+class TestOnlyFilter(Base):
+    """--only KEY（event_listener 事件触发）：开新单只看这一张；不合格 / 不存在就什么都不开。"""
+
+    def test_only_claims_named_job_not_older_one(self):
+        old, new = job(150, "2026-11-18T10:00:00Z"), job(151, "2026-11-18T11:00:00Z")
+        self.seed(old, new)
+        R.run_once(self.cfg, self.d, only=new["key"])
+        js = self.jobs()
+        self.assertTrue(R.ax(js[new["key"]]))
+        self.assertEqual(js[new["key"]]["state"], "executing")
+        self.assertFalse(R.ax(js[old["key"]]))
+        self.assertEqual(js[old["key"]]["state"], "pending")
+
+    def test_only_unknown_key_opens_nothing(self):
+        a = job(150, "2026-11-18T10:00:00Z")
+        self.seed(a)
+        self.assertEqual(R.run_once(self.cfg, self.d, only="nope#1@x"), "")
+        self.assertFalse(R.ax(self.jobs()[a["key"]]))
+
+
 if __name__ == "__main__":
     unittest.main()
