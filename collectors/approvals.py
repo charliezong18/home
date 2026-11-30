@@ -405,6 +405,31 @@ def ingest_refresh(data, ev, http, token):
     return "new-job"
 
 
+def owner_gate(ev):
+    """只认 Charlie 本人对当前版本下的判（服务 RUNNER-EVENTS.md「执行者身份」）。返回 (放行?, 跳过原因)。
+    画可：data.decided_by.is_owner is True 且 data.is_current_revision is True；
+    更新：data.requested_by.is_owner is True。字段缺失 / 类型不对（如 "true"、1）/ false 一律不放行——
+    受邀拍板人也能下判，服务源行缺失时 fail-closed 给 false，所以这里严格比对 `is True`。
+    兜底 scan（GET /api/v1/events）与常驻长轮询（GET /api/v1/runner/events）共用此函数。"""
+    d = ev.get("data") if isinstance(ev, dict) else None
+    if not isinstance(d, dict):
+        return False, "事件无 data"
+    t = ev.get("type")
+    if t == "decision.created":
+        who = d.get("decided_by")
+        if not (isinstance(who, dict) and who.get("is_owner") is True):
+            return False, f"画可非本人（decided_by={who!r}）"
+        if d.get("is_current_revision") is not True:
+            return False, f"画可针对的不是当前版本（is_current_revision={d.get('is_current_revision')!r}）"
+        return True, None
+    if t == "refresh.requested":
+        who = d.get("requested_by")
+        if not (isinstance(who, dict) and who.get("is_owner") is True):
+            return False, f"更新请求非本人（requested_by={who!r}）"
+        return True, None
+    return False, f"不受理的事件类型 {t!r}"
+
+
 def scan_service(data, http=None, token_file=None):
     """在 scan 的同一把台账锁里扫服务 events。无 token → 跳过并返回一行原因；失败不前移服务游标。"""
     tok, why = service_token(token_file)
@@ -423,6 +448,10 @@ def scan_service(data, http=None, token_file=None):
                 if not is_refresh and (ev.get("type") != "decision.created" or (ev.get("data") or {}).get("verdict") != "approve"):
                     continue
                 if not ev.get("ref_id") or (floor and parse(ev["created_at"]) < floor):
+                    continue
+                ok, why = owner_gate(ev)
+                if not ok:  # 不建单、不报错、不重试；游标照常前移
+                    log(f"service: 跳过 {ev.get('type')} {ev.get('review_id')}@{ev.get('ref_id')}：{why}")
                     continue
                 res[(ingest_refresh if is_refresh else ingest_service)(data, ev, http, tok)].append(ev["review_id"])
             cur = page.get("next_cursor") or cur

@@ -119,7 +119,9 @@ class FakeService:
         self.calls.append((method, path, body))
         if method == "GET" and path.startswith("/api/v1/events"):
             return {"items": [{"review_id": RID, "type": "refresh.requested", "ref_id": REQ,
-                               "data": {"request_id": REQ, "status": "queued"}, "created_at": A.iso(A.now())}],
+                               "data": {"request_id": REQ, "status": "queued",
+                                        "requested_by": {"id": "usr_charlie", "is_owner": True}},
+                               "created_at": A.iso(A.now())}],
                     "next_cursor": "c1", "has_more": False}
         if method == "GET" and path.endswith("/refresh-requests"):
             return {"items": [{"request_id": REQ, "status": "queued", "note": "核对价格"}]}
