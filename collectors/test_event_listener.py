@@ -18,7 +18,8 @@ RID = "rv_01TESTREVIEW000000000000"
 
 def refresh_ev(req="rfr_1", seq=1):
     return {"seq": seq, "review_id": RID, "type": "refresh.requested", "ref_id": req,
-            "data": {"request_id": req, "status": "queued"}, "created_at": "2026-11-29T00:00:00Z"}
+            "data": {"request_id": req, "status": "queued", "requested_by": {"id": "usr_charlie", "is_owner": True}},
+            "created_at": "2026-11-29T00:00:00Z"}
 
 
 class FakeService:
@@ -134,7 +135,8 @@ class TestDelivery(Base):
         self.assertEqual(self.cursor(), "c1")
 
     def test_approve_event_maps_to_service_key_and_others_ignored(self):
-        ap = {"seq": 2, "review_id": RID, "type": "decision.created", "ref_id": "dec_9", "data": {"verdict": "approve"}, "created_at": "x"}
+        ap = {"seq": 2, "review_id": RID, "type": "decision.created", "ref_id": "dec_9", "created_at": "x",
+              "data": {"verdict": "approve", "decided_by": {"id": "usr_charlie", "is_owner": True}, "is_current_revision": True}}
         rej = dict(ap, ref_id="dec_10", data={"verdict": "reject"})
         self.svc.script = [(200, {"items": [ap, rej], "next_cursor": "c2"})]
         self.write_state("c1")

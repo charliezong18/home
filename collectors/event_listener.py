@@ -191,6 +191,10 @@ def poll_once(state_path, deps, mode="run", wait=25):
         if key in s["seen"]:
             log(f"重复事件 {key}，跳过")
             continue
+        ok, why = A.owner_gate(ev)  # 与兜底 scan 同一判定：只认本人（画可还须当前版本）
+        if not ok:
+            log(f"跳过 {ev.get('type')} {key}：{why}")
+            continue
         log(f"事件 {ev.get('type')} {key}")
         try:
             res = process_dry_ack(ev, key, deps, tok) if mode == "dry-ack" else process_run(ev, key, deps)

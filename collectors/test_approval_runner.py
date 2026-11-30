@@ -974,7 +974,8 @@ class TestServiceSource(Base):
         self.token()
         recent = A.iso(A.now())
         ev = lambda t, did, verdict, rev=2: {"review_id": "rv_1", "type": t, "ref_id": did, "created_at": recent,
-                                             "data": {"verdict": verdict, "revision_no": rev}}
+                                             "data": {"verdict": verdict, "revision_no": rev, "is_current_revision": True,
+                                                      "decided_by": {"id": "u_c", "is_owner": True}}}
         pages = [{"items": [ev("comment.created", "c1", None), ev("decision.created", "dc_0", "request_changes")],
                   "next_cursor": "c-1", "has_more": True},
                  {"items": [ev("decision.created", "dc_1", "approve")], "next_cursor": "c-2", "has_more": False}]
