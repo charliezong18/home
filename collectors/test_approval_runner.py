@@ -830,6 +830,14 @@ class TestP1_6_ServiceDedup(Base):
         self.assertEqual(sorted(data["jobs"]), ["menxia-service#rv_1@dc_a"])
         self.assertEqual(data["jobs"]["menxia-service#rv_1@dc_a"]["duplicate_decisions"], ["dc_b"])
 
+    def test_missing_revision_no_not_folded(self):
+        """Fable N3：两边都缺 revision_no（None == None）不得去重折叠。"""
+        data = {"jobs": {}, "references": {}}
+        for did, at in (("dc_a", "2026-11-18T10:00:00Z"), ("dc_b", "2026-11-18T12:00:00Z")):
+            A.ingest_service(data, {"review_id": "rv_1", "ref_id": did, "created_at": at,
+                                    "data": {"verdict": "approve"}}, self.http, "x")
+        self.assertEqual(sorted(data["jobs"]), ["menxia-service#rv_1@dc_a", "menxia-service#rv_1@dc_b"])
+
     def test_new_revision_same_fold_not_run_twice(self):
         cfg = R.normalize_config(dict(self.cfg, service_admin_ids=["u_c"]))
         base = dict(job(0, "2026-11-18T10:00:00Z"), source="menxia-service", pr=None, review_id="rv_1",
@@ -1110,6 +1118,18 @@ class TestDigest(Base):
         self.assertNotIn("RESULT.zh-CN.md", out)
         self.assertNotIn("/Users/", out)
         self.assertNotIn("开始执行", out)
+
+    def test_scan_created_blocked_is_reported(self):
+        """agy N-2：建单即 blocked（by=scan）要出现在汇报里；scan 的 pending 不报。"""
+        j = dict(job(310, "2026-11-18T10:00:00Z", state="blocked"),
+                 history=[{"at": "2026-11-18T10:00:00Z", "to": "blocked", "by": "scan", "reason": "fail-closed：缺 owner id"}])
+        p = dict(job(311, "2026-11-18T10:00:00Z"),
+                 history=[{"at": "2026-11-18T10:00:00Z", "to": "pending", "by": "scan"}])
+        self.seed(j, p)
+        out, _ = D.digest(self.cfg)
+        self.assertIn("卡住：FIXTURE #310", out)
+        self.assertIn("fail-closed：缺 owner id", out)
+        self.assertNotIn("#311", out)
 
     def _refresh_job(self, to, **extra):
         hist = [{"at": "2026-11-18T10:00:00Z", "to": "pending", "by": "scan"},

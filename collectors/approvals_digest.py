@@ -74,7 +74,9 @@ def digest(cfg):
             fresh = [h for h in hist if A.parse(h["at"]) >= since]
         else:
             fresh = []
-        lines += [line(j, h) for h in fresh if h.get("to") in VERB and h.get("by") == "autoexec"]
+        # autoexec 的状态变化都报；另外「建单即 blocked」（by=scan，如缺 owner id / owner 当前版本无判）也要报，否则台账里卡着没人看见
+        lines += [line(j, h) for h in fresh if h.get("to") in VERB
+                  and (h.get("by") == "autoexec" or (h.get("to") == "blocked" and h.get("by") == "scan"))]
     warn = "".join(f"\n（配置告警：{w}）" for w in cfg["_warnings"])
     return (("门下自动执行汇报：\n" + "\n".join(lines) + warn) if lines else ""), new_cur
 

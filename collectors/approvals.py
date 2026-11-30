@@ -334,7 +334,7 @@ def ingest_service(data, ev, http, token):
         return "dup"
     rev = (ev.get("data") or {}).get("revision_no")
     for j in list(data["jobs"].values()) + list(data["references"].values()):  # 同一 review 同一 revision 重复 approve
-        if j.get("source") == SERVICE and j.get("review_id") == rid and j.get("revision_no") == rev:
+        if rev is not None and j.get("source") == SERVICE and j.get("review_id") == rid and j.get("revision_no") == rev:
             j.setdefault("duplicate_decisions", [])
             if did not in j["duplicate_decisions"]:
                 j["duplicate_decisions"].append(did)
