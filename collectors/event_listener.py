@@ -38,6 +38,7 @@ DEFAULT_STATE = os.path.join(A.STATE_DIR, "event_listener.json")
 SEEN_MAX = 500
 RETRY_DELAY = 10
 RETRY_MAX = 12  # 锁忙时最多重试 ~2 分钟，之后交给兜底 cron
+IDLE_TICK_SEC = 60  # 空返回后顺带 reap 在办单的最小间隔
 
 
 def log(msg):
@@ -121,6 +122,16 @@ class Deps:
         except (OSError, ValueError):
             return None
 
+    def has_active(self):
+        """台账里有没有执行器在办单（autoexec.phase 非空且未 closed）。"""
+        path, _ = A.paths()
+        try:
+            with open(path) as f:
+                jobs = (json.load(f).get("jobs") or {}).values()
+        except (OSError, ValueError):
+            return False
+        return any((j.get("autoexec") or {}).get("phase") not in (None, "closed") for j in jobs)
+
     def lock_busy(self):
         p = os.path.join(A.STATE_DIR, "autoexec.lock")
         if not os.path.exists(p):
@@ -153,7 +164,11 @@ def process_run(ev, key, deps):
         if j.get("autoexec") or j.get("state") != "pending":
             return f"已接单 state={j.get('state')}" + (f"；runner: {' | '.join(lines)}" if lines else "")
         if not deps.lock_busy():
-            return "runner 未接（不合格 / 有在办单 / 日上限 / 未启用），留给兜底轮询" + (f"；runner: {' | '.join(lines)}" if lines else "")
+            # 原因由 runner 的「未接原因：…」行给出（有在办单 <key>/<title> / 日上限 x/y / 不合格 / 未启用 / 急停）
+            reasons = [ln.split("未接原因：", 1)[1] for x in lines for ln in x.splitlines() if "未接原因：" in ln]
+            if reasons:
+                return f"runner 未接：{'；'.join(reasons)}；留给兜底轮询（在办单结束时 runner 同轮会接）"
+            return "runner 未接（runner 没给原因：不合格 / 有在办单 / 日上限 / 未启用），留给兜底轮询" + (f"；runner: {' | '.join(lines)}" if lines else "")
         if attempt < RETRY_MAX:
             deps.sleep(RETRY_DELAY)
     return f"autoexec.lock 一直被占（{RETRY_MAX} 次重试），留给兜底轮询"
@@ -208,16 +223,36 @@ def poll_once(state_path, deps, mode="run", wait=25):
     return "ok" if items else "empty"
 
 
+def idle_tick(deps):
+    """长轮询空返回后的轻量收尾：有在办单时跑一次 `approval_runner.py`（无 --only，runner 自己带 autoexec.lock）。
+    作用：worker 异步退出后不必等兜底 cron（10 分钟）——这里 ≤IDLE_TICK_SEC 内就 reap，runner 同轮接下一张。
+    取舍：没有在办单时不调（避免每 25s 起一个 python 进程；无在办单时下一张单由事件 / 兜底 cron 接）；
+    最小间隔 IDLE_TICK_SEC，不让 check_worker / CI 查询比原来的 cron 密太多。返回日志行或 None。"""
+    if not deps.has_active():
+        return None
+    py = sys.executable or "python3"
+    rc, out, err = deps.run([py, os.path.join(HERE, "approval_runner.py")])
+    return f"idle tick runner rc={rc}" + (f": {(out or err).strip()[:300]}" if (out or err).strip() else "")
+
+
 def backoff_delay(failures, cap):
     return min(cap, 2 ** max(0, failures - 1)) * (0.8 + 0.4 * random.random())
 
 
 def loop(state_path, deps, mode="run", wait=25, max_backoff=300, max_seconds=None, once=False):
-    failures, t0 = 0, time.monotonic()
+    failures, t0, last_tick = 0, time.monotonic(), None
     while True:
         try:
-            poll_once(state_path, deps, mode, wait)
+            res = poll_once(state_path, deps, mode, wait)
             failures = 0
+            if res == "empty" and mode == "run" and (last_tick is None or time.monotonic() - last_tick >= IDLE_TICK_SEC):
+                last_tick = time.monotonic()
+                try:
+                    msg = idle_tick(deps)
+                    if msg:
+                        log(msg)
+                except Exception as e:  # noqa: BLE001 — 加速器，失败不影响长轮询
+                    log(f"idle tick 失败 {type(e).__name__}: {str(e)[:200]}（留给兜底轮询）")
         except HttpError as e:
             failures += 1
             d = max_backoff if e.status == 401 else backoff_delay(failures, max_backoff)

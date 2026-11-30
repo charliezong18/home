@@ -4,6 +4,7 @@ REVIEW-26 的每条 P0/P1 都有对应测试（类名带编号）。
 """
 import base64
 import datetime as dt
+import fcntl
 import glob
 import json
 import os
@@ -768,9 +769,9 @@ class TestP1_4_RetryThenBlock(Base):
         a = self.jobs()[j1["key"]]
         self.assertEqual(a["autoexec"]["phase"], "closed")
         self.assertIn(a["state"], ("done", "blocked"))  # 状态已先落（transition 在发布之前）
-        self.d.gh = orig
-        self.assertIn("开始", R.run_once(self.cfg, self.d))
+        # 放弃（closed）的那一轮就已接着开下一张（链式接单）；不必等下一轮
         self.assertEqual(self.jobs()[j2["key"]]["state"], "executing")
+        self.assertIn("开始", outs[2])
 
     def test_persistent_dispatch_error_blocks(self):
         a = job(192, "2026-11-18T10:00:00Z")
@@ -1181,6 +1182,104 @@ class TestOnlyFilter(Base):
         self.seed(a)
         self.assertEqual(R.run_once(self.cfg, self.d, only="nope#1@x"), "")
         self.assertFalse(R.ax(self.jobs()[a["key"]]))
+
+
+class TestChainNext(Base):
+    """在办单进入终态的那一轮，同进程接着开下一张合格 pending 单；锁 / 日上限 / ineligible 照守；未接原因写清。"""
+
+    def _two(self):
+        a, b = job(160, "2026-11-18T10:00:00Z"), job(161, "2026-11-18T11:00:00Z")
+        self.seed(a, b)
+        R.run_once(self.cfg, self.d)  # a 开跑（worker 已起），b 排队
+        self.assertEqual(self.jobs()[b["key"]]["state"], "pending")
+        return a, b
+
+    def test_next_starts_same_round_after_done(self):
+        a, b = self._two()
+        self.finish_worker(a["key"], DONE_LINE)
+        R.run_once(self.cfg, self.d)
+        js = self.jobs()
+        self.assertEqual(js[a["key"]]["state"], "done")
+        self.assertEqual(R.ax(js[a["key"]])["phase"], "closed")
+        self.assertEqual(js[b["key"]]["state"], "executing")  # 同一轮就被接走，没等下一轮
+        self.assertEqual(self.d.scopes, 2)
+        self.assertEqual(R.ax(js[b["key"]])["phase"], "launched")
+
+    def test_next_starts_same_round_after_blocked(self):
+        a, b = self._two()
+        self.finish_worker(a["key"], "boom", subtype="error", rc=1)
+        R.run_once(self.cfg, self.d)
+        js = self.jobs()
+        self.assertEqual(js[a["key"]]["state"], "blocked")
+        self.assertEqual(js[b["key"]]["state"], "executing")
+
+    def test_running_job_does_not_chain(self):
+        a, b = self._two()
+        R.run_once(self.cfg, self.d)  # a 的 worker 还没退出
+        self.assertEqual(self.jobs()[b["key"]]["state"], "pending")
+        self.assertEqual(self.d.scopes, 1)
+
+    def test_lock_held_means_no_double_run(self):
+        a, b = self._two()
+        self.finish_worker(a["key"], DONE_LINE)
+        with open(os.path.join(A.STATE_DIR, "autoexec.lock"), "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 另一进程占着锁
+            self.assertEqual(R.run_once(self.cfg, self.d), "")
+            js = self.jobs()
+            self.assertNotEqual(js[a["key"]]["state"], "done")  # 锁被占：连收尾都不动
+            self.assertEqual(js[b["key"]]["state"], "pending")
+            self.assertEqual(self.d.scopes, 1)
+        # 释放后才收尾并接下一张
+        R.run_once(self.cfg, self.d)
+        self.assertEqual(self.jobs()[b["key"]]["state"], "executing")
+
+    def test_daily_limit_stops_chain(self):
+        today = A.iso(A.now())
+        a, b = job(160, "2026-11-18T10:00:00Z"), job(161, "2026-11-18T11:00:00Z")
+        done = [dict(job(110 + i, "2026-11-18T01:00:00Z", state="done"),
+                     autoexec={"phase": "closed", "started_at": today}) for i in range(2)]
+        self.seed(a, b, *done)
+        R.run_once(self.cfg, self.d)  # a 是今天第 3 张
+        self.assertTrue(R.ax(self.jobs()[a["key"]]))
+        self.finish_worker(a["key"], DONE_LINE)
+        R.run_once(self.cfg, self.d)
+        js = self.jobs()
+        self.assertEqual(js[a["key"]]["state"], "done")
+        self.assertEqual(js[b["key"]]["state"], "pending")  # 日上限 3/3，不接
+        self.assertEqual(self.d.scopes, 1)
+
+    def test_ineligible_next_not_started(self):
+        a = job(160, "2026-11-18T10:00:00Z")
+        b = job(161, "2026-11-18T11:00:00Z", merged_by="someone-else")
+        self.seed(a, b)
+        R.run_once(self.cfg, self.d)
+        self.finish_worker(a["key"], DONE_LINE)
+        R.run_once(self.cfg, self.d)
+        self.assertEqual(self.jobs()[b["key"]]["state"], "pending")
+        self.assertEqual(self.d.scopes, 1)
+
+    # ---- 未接原因 ----
+    def test_reason_active_job(self):
+        a, b = self._two()
+        out = R.run_once(self.cfg, self.d, only=b["key"])
+        self.assertIn("未接原因：有在办单", out)
+        self.assertIn(a["key"], out)
+        self.assertIn("FIXTURE #160", out)
+
+    def test_reason_daily_limit(self):
+        today = A.iso(A.now())
+        done = [dict(job(110 + i, "2026-11-18T01:00:00Z", state="done"),
+                     autoexec={"phase": "closed", "started_at": today}) for i in range(3)]
+        b = job(120, "2026-11-18T10:00:00Z")
+        self.seed(*done, b)
+        self.assertEqual(R.run_once(self.cfg, self.d, only=b["key"]), "未接原因：日上限 3/3（画可单）")
+
+    def test_reason_ineligible_and_disabled(self):
+        b = job(120, "2026-11-18T10:00:00Z", merged_by="someone-else")
+        self.seed(b)
+        self.assertIn("未接原因：不合格：", R.run_once(self.cfg, self.d, only=b["key"]))
+        off = R.normalize_config(dict(self.cfg, enabled=False))
+        self.assertIn("未接原因：未启用", R.run_once(off, self.d, only=b["key"]))
 
 
 # ---------- home PR #37 双查：runner 在沙箱外碰到的 worker 产物一律不可信 ----------

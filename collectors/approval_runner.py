@@ -2672,7 +2672,11 @@ def run_once(cfg, deps=None, dry_run=False, only=None):
     if dry_run:
         return plan(cfg)
     if not cfg.get("enabled") or os.path.exists(pause_file()):
-        return "；".join(f"门下自动执行配置告警：{w}" for w in cfg["_warnings"])
+        lines = [f"门下自动执行配置告警：{w}" for w in cfg["_warnings"]]
+        if only is not None:  # 事件触发时说清为什么没接
+            lines.append(REASON_PREFIX + ("急停文件 AUTOEXEC_PAUSE 存在" if cfg.get("enabled")
+                                          else "未启用（enabled=false 或缺配置）"))
+        return "；".join(lines)
     os.makedirs(A.STATE_DIR, exist_ok=True)
     with open(os.path.join(A.STATE_DIR, "autoexec.lock"), "w") as lk:
         try:
@@ -2684,34 +2688,86 @@ def run_once(cfg, deps=None, dry_run=False, only=None):
             return "\n".join(recovered)
         st = selftest_today(deps)
         cfg = dict(cfg, _selftest_ok=bool(st.get("ok")))
-        jobs = read_ledger()["jobs"]
-        cur = active_job(jobs)
-        if not cur and not cfg["_selftest_ok"]:  # 自检 FAIL：当天不开新单（在办单的收尾照走，派工在 do_dispatch 里挡）
-            return selftest_line(st)
-        if not cur:
-            for cand in sorted((j for j in jobs.values() if (only is None or j["key"] == only)
-                                and ineligible_reason(j, cfg, jobs) is None
-                                and under_limit(j, jobs, cfg)), key=approved_at):
-                cur = (claim_refresh if is_refresh(cand) else claim)(cand["key"])
-                if cur:
-                    break
+        outs = []
+        # 在办单进入终态（phase=closed：done/blocked/failed/超时被杀/放弃）后，同一进程、同一把锁里立刻再选下一张
+        # 合格 pending 单——不必再等兜底 cron / 下一个事件。每次都重读台账，日上限 / ineligible / 并发 1 照常；
+        # 上限 CHAIN_MAX 只是防御（日上限本身已经有界）。
+        for rnd in range(CHAIN_MAX + 1):
+            jobs = read_ledger()["jobs"]
+            cur = active_job(jobs)
+            if not cur and not cfg["_selftest_ok"]:  # 自检 FAIL：当天不开新单（在办单的收尾照走，派工在 do_dispatch 里挡）
+                if rnd == 0:
+                    return selftest_line(st)
+                break
             if not cur:
-                return ""
-        try:
-            out = advance(cur, cfg, deps)
-            if not cfg["_selftest_ok"]:
-                out = "\n".join(x for x in (out, selftest_line(st)) if x)
-            return "\n".join([out] * bool(out) + [f"（配置告警：{w}）" for w in cfg["_warnings"]] * bool(out))
-        except (Exception, SystemExit) as e:  # noqa: BLE001 — 计错；满 retry_limit 放弃本单，不堵后续
-            err = f"{type(e).__name__}: {str(e)[:200]}"
-            j = patch(cur["key"], errors=ax(read_ledger()["jobs"][cur["key"]]).get("errors", 0) + 1, last_error=err)
-            if ax(j)["errors"] >= cfg["retry_limit"]:
-                try:
-                    return give_up(j, cfg, deps, err)
-                except (Exception, SystemExit) as e2:  # noqa: BLE001
-                    patch(cur["key"], phase="closed", closed_at=A.iso(now()), last_error=f"放弃时也出错：{e2}")
-                    return f"门下自动执行：卡住 {cur.get('title')}——{err}"
-            return f"门下自动执行：本轮出错（第 {ax(j)['errors']}/{cfg['retry_limit']} 次），下轮重试（{err}）"
+                if rnd > 0 and os.path.exists(pause_file()):
+                    break
+                for cand in sorted((j for j in jobs.values() if (only is None or j["key"] == only)
+                                    and ineligible_reason(j, cfg, jobs) is None
+                                    and under_limit(j, jobs, cfg)), key=approved_at):
+                    cur = (claim_refresh if is_refresh(cand) else claim)(cand["key"])
+                    if cur:
+                        break
+                if not cur:
+                    break
+            try:
+                out = advance(cur, cfg, deps)
+                if not cfg["_selftest_ok"]:
+                    out = "\n".join(x for x in (out, selftest_line(st)) if x)
+                if out:
+                    outs.append(out)
+            except (Exception, SystemExit) as e:  # noqa: BLE001 — 计错；满 retry_limit 放弃本单，不堵后续
+                err = f"{type(e).__name__}: {str(e)[:200]}"
+                j = patch(cur["key"], errors=ax(read_ledger()["jobs"][cur["key"]]).get("errors", 0) + 1, last_error=err)
+                if ax(j)["errors"] >= cfg["retry_limit"]:
+                    try:
+                        outs.append(give_up(j, cfg, deps, err))
+                    except (Exception, SystemExit) as e2:  # noqa: BLE001
+                        patch(cur["key"], phase="closed", closed_at=A.iso(now()), last_error=f"放弃时也出错：{e2}")
+                        outs.append(f"门下自动执行：卡住 {cur.get('title')}——{err}")
+                else:
+                    outs.append(f"门下自动执行：本轮出错（第 {ax(j)['errors']}/{cfg['retry_limit']} 次），下轮重试（{err}）")
+                    break
+            if ax(read_ledger()["jobs"].get(cur["key"]) or {}).get("phase") != "closed":
+                break  # 还在办（worker 在跑 / CI 在等）：下一轮再续
+        if only is not None:
+            why = unstarted_reason(only, cfg, st)
+            if why:
+                outs.append(why)
+        if outs and not only_reason_only(outs, only):
+            return "\n".join(outs + [f"（配置告警：{w}）" for w in cfg["_warnings"]])
+        return "\n".join(outs)
+
+
+CHAIN_MAX = 5
+REASON_PREFIX = "未接原因："
+
+
+def only_reason_only(outs, only):
+    """outs 里只有「未接原因」行 → 不附配置告警（与原来「没干活就返回空」一致）。"""
+    return all(o.startswith(REASON_PREFIX) for o in outs)
+
+
+def unstarted_reason(key, cfg, st=None):
+    """--only 的那张单本轮仍是 pending 没被接时，给一句具体原因（有在办单 <key>/<title> / 日上限 x/y / 不合格原因 /
+    沙箱自检 FAIL）；单不存在或已被接 → ""。event_listener 把 runner 的这行原样写进日志。"""
+    jobs = read_ledger()["jobs"]
+    j = jobs.get(key)
+    if not j or j["state"] != "pending" or ax(j):
+        return ""
+    why = ineligible_reason(j, cfg, jobs)
+    if why:
+        return f"{REASON_PREFIX}不合格：{why}"
+    if not under_limit(j, jobs, cfg):
+        r = is_refresh(j)
+        return (f"{REASON_PREFIX}日上限 {started_today(jobs, r)}/{cfg['refresh_daily_limit' if r else 'daily_limit']}"
+                f"（{'更新' if r else '画可'}单）")
+    cur = active_job(jobs)
+    if cur:
+        return f"{REASON_PREFIX}有在办单 {cur['key']}/{cur.get('title')}（phase={ax(cur).get('phase')}），等它结束后同轮接"
+    if st is not None and not st.get("ok"):
+        return f"{REASON_PREFIX}沙箱自检 FAIL，当天不开新单"
+    return f"{REASON_PREFIX}本轮未选中（原因不明）"
 
 
 def plan(cfg):

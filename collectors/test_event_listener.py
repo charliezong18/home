@@ -80,8 +80,13 @@ class FakeDeps(L.Deps):
         self.calls.append(argv[1:])
         if argv[1].endswith("approval_runner.py"):
             self.ledger[argv[-1]] = self.job_after_runner() if callable(self.job_after_runner) else self.job_after_runner
-            return 0, "门下更新：开始 FIXTURE\n", ""
+            return 0, getattr(self, "run_out", "门下更新：开始 FIXTURE\n"), ""
         return 0, "", ""
+
+    active = False
+
+    def has_active(self):
+        return self.active
 
     def runner_calls(self):
         return [c for c in self.calls if c[0].endswith("approval_runner.py")]
@@ -180,6 +185,27 @@ class TestDelivery(Base):
         L.poll_once(self.state, self.d, wait=0)
         self.assertEqual(len(self.d.runner_calls()), 1)
         self.assertEqual(self.d.sleeps, [])
+
+    def test_not_claimed_log_names_reason(self):
+        self.d.job_after_runner = {"state": "pending"}
+        self.d.run_out = "未接原因：有在办单 k1/某折（phase=r_writing），等它结束后同轮接\n"
+        self.svc.script = [(200, {"items": [refresh_ev()], "next_cursor": "c1"})]
+        import io
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            L.poll_once(self.state, self.d, wait=0)
+        self.assertIn("runner 未接：有在办单 k1/某折", buf.getvalue())
+
+    def test_idle_tick_runs_runner_only_when_active_and_throttled(self):
+        self.d.active = True
+        self.svc.script = [(200, {"items": [], "next_cursor": "c0"})] * 3
+        L.loop(self.state, self.d, wait=0, once=True)
+        self.assertEqual([c[1:] for c in self.d.runner_calls()], [[]])  # 无 --only
+        self.d.calls.clear()
+        self.d.active = False
+        L.loop(self.state, self.d, wait=0, once=True)
+        self.assertEqual(self.d.runner_calls(), [])  # 没有在办单不调
 
     def test_dry_ack_patches_running_without_runner(self):
         self.svc.script = [(200, {"items": [refresh_ev("rfr_9")], "next_cursor": "c1"})]
