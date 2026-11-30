@@ -2211,8 +2211,8 @@ def is_refresh(job):
 
 
 def refresh_ineligible(job, cfg):
-    """None = 可以跑。只认 Charlie：mxa_ 只看得到实例管理员拥有的单，服务端只许 owner / 拍板人发起；
-    再要求拍板人也在 service_admin_ids，于是两种可能的发起人都是 Charlie。"""
+    """None = 可以跑。只认 Charlie 本人发起的更新：入账时存的事件 data.requested_by 必须 is_owner is True
+    （与 owner_gate 同一判定，服务端 RUNNER-EVENTS.md「执行者身份」）。不看该折拍板人是谁（N-6/N7）。"""
     if job["state"] != "pending":
         return f"状态 {job['state']}"
     if ax(job):
@@ -2222,10 +2222,9 @@ def refresh_ineligible(job, cfg):
         return "未配置 autoexec_since"
     if approved_at(job) < since:
         return f"旧积压（请求 {job.get('merged_at')} < autoexec_since {cfg['autoexec_since']}）"
-    ids = {str(x) for x in cfg.get("service_admin_ids") or []}
-    d = job.get("decider") or {}
-    if not ids or not ({str(d.get(k)) for k in ("id", "user_id", "email") if d.get(k)} & ids):
-        return "该折拍板人不在 service_admin_ids（未配置或不是 Charlie），不能确认是 Charlie 发起的更新"
+    who = job.get("requested_by")
+    if not (isinstance(who, dict) and who.get("is_owner") is True):
+        return f"更新请求非本人（requested_by={who!r}），不能确认是 Charlie 发起的更新"
     return None
 
 

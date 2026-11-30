@@ -334,7 +334,7 @@ def ingest_service(data, ev, http, token):
         return "dup"
     rev = (ev.get("data") or {}).get("revision_no")
     for j in list(data["jobs"].values()) + list(data["references"].values()):  # 同一 review 同一 revision 重复 approve
-        if j.get("source") == SERVICE and j.get("review_id") == rid and j.get("revision_no") == rev:
+        if rev is not None and j.get("source") == SERVICE and j.get("review_id") == rid and j.get("revision_no") == rev:
             j.setdefault("duplicate_decisions", [])
             if did not in j["duplicate_decisions"]:
                 j["duplicate_decisions"].append(did)
@@ -356,21 +356,40 @@ def ingest_service(data, ev, http, token):
     decs = http("GET", f"/api/v1/reviews/{rid}/decisions", token) or {}
     decs = decs.get("items", decs) if isinstance(decs, dict) else decs
     me = next((d for d in decs or [] if d.get("id") == did), {})
+    # N-2：只把 owner（Charlie）对当前版本下的判交给定范围模型。服务 GET /decisions 的每条只有 decider.id、没有 is_owner，
+    # owner 的 id 取自本事件 data.decided_by（owner_gate 已核 is_owner is True）；当前版本 = 本事件 revision_no
+    # （owner_gate 已核 is_current_revision is True）。拍板人 / 受邀人的判一律剔除；拿不到 owner id 就一条都不给，且单直接 blocked（fail-closed，见下）。
+    who = (ev.get("data") or {}).get("decided_by")
+    owner_id = who.get("id") if isinstance(who, dict) and who.get("is_owner") is True else None
+    rev_ok = isinstance(rev, int) and not isinstance(rev, bool)  # 事件缺 revision_no 时 None == None 不能算“当前版本”
+    owner_decs = [d for d in decs or [] if owner_id and rev_ok and isinstance(d.get("decider"), dict)
+                  and d["decider"].get("id") == owner_id and d.get("revision_no") == rev]
+    # revb2 Fable F8：拿不到 owner id、或 owner 当前版本一条判都没有 → 建单即 blocked（写 block_reason），
+    # 不进 pending、执行器不接；留单是为了台账可见、人工处理。
+    if not owner_id:
+        block = "fail-closed：事件 decided_by 缺 owner id（或 is_owner 不是 True），拿不到本人的判，不交给执行器"
+    elif not owner_decs:
+        block = f"fail-closed：服务 decisions 里没有 owner {owner_id} 对当前版本 rev={rev} 的判，不交给执行器"
+    else:
+        block = None
+    state = "blocked" if block else "pending"
     data["jobs"][k] = {
         "decider": me.get("decider") or None,
-        **base, "state": "pending", "state_zh": STATES["pending"],
+        **base, "state": state, "state_zh": STATES[state],
         "merge_is_authorization": False, "authorized_scope": None,
         "pending_decisions": "\n".join(f"{i + 1}) {q.get('prompt') or q.get('text') or q.get('title') or q}" for i, q in enumerate(qs))
         or None,
         "destination": None,
         "decisions": [{"id": d.get("id"), "where": "decision", "at": d.get("created_at"), "path": None,
+                       "author": f"{CHARLIE}（owner {owner_id}）",
                        "body": json.dumps({x: d.get(x) for x in ("verdict", "answers", "note")}, ensure_ascii=False)[:2000]}
-                      for d in decs or []],
+                      for d in owner_decs],
         "owner_session": None, "owner_reason": "门下服务来源，无 Hermes 会话归属",
-        "task_id": None, "evidence": None, "block_reason": None,
-        "history": [{"at": iso(now()), "to": "pending", "by": "scan"}], "event_ids": [], "writeback": None,
+        "task_id": None, "evidence": None, "block_reason": block,
+        "history": [{"at": iso(now()), "to": state, "by": "scan", **({"reason": block} if block else {})}],
+        "event_ids": [], "writeback": None,
     }
-    queue_event(data, f"job {k} source=menxia-service")
+    queue_event(data, f"job {k} source=menxia-service" + (f" BLOCKED: {block}" if block else ""))
     return "new-job"
 
 
@@ -393,7 +412,8 @@ def ingest_refresh(data, ev, http, token):
         "key": k, "kind": "refresh", "source": SERVICE, "repo": SERVICE, "pr": None, "review_id": rid,
         "request_id": req, "note": me.get("note"), "title": rv.get("title") or ev.get("review_title"),
         "web_url": rv.get("web_url"), "revision_no_at_request": rv.get("current_revision_no"),
-        "decider": rv.get("decider") or None, "merge_sha": None, "merged_at": ev["created_at"], "merged_by": None,
+        # N-6/N7：存发起人（事件 data.requested_by，owner_gate 已核 is_owner），不再存该折拍板人
+        "requested_by": (ev.get("data") or {}).get("requested_by"), "merge_sha": None, "merged_at": ev["created_at"], "merged_by": None,
         "labels_at_merge": [l if isinstance(l, str) else l.get("name") for l in rv.get("labels") or []],
         "detected_at": iso(now()), "state": "pending", "state_zh": STATES["pending"],
         "merge_is_authorization": False, "authorized_scope": None, "pending_decisions": None, "destination": None,

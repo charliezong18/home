@@ -182,7 +182,28 @@ def test_ingest_and_idempotent(state):
         assert A.ingest_refresh(data, svc("GET", "/api/v1/events", "t")["items"][0], svc, "t") == "dup"
     assert len(R.read_ledger()["jobs"]) == 1
     assert R.ineligible_reason(j, cfg()) is None
-    assert "service_admin_ids" in R.ineligible_reason(j, cfg(service_admin_ids=["usr_other"]))
+    assert j["requested_by"] == {"id": "usr_charlie", "is_owner": True} and "decider" not in j
+    # N-6/N7：发起人才算数；不再看 service_admin_ids / 拍板人
+    assert R.ineligible_reason(j, cfg(service_admin_ids=["usr_other"])) is None
+    for bad in (None, {"id": "usr_bob", "is_owner": False}, {"id": "usr_charlie", "is_owner": "true"}, "usr_charlie"):
+        assert "非本人" in R.ineligible_reason(dict(j, requested_by=bad), cfg())
+
+
+class DeciderIsOther(FakeService):
+    """拍板人设为他人（usr_bob）的折。"""
+    def __call__(self, method, path, token, body=None):
+        r = super().__call__(method, path, token, body)
+        if method == "GET" and path == f"/api/v1/reviews/{RID}":
+            r = dict(r, decider={"id": "usr_bob", "display_name": "Bob"})
+        return r
+
+
+def test_owner_refresh_runs_when_decider_is_other(state):
+    """N-6/N7：拍板人是他人时，Charlie 本人点「更新」仍可执行（旧实现会因拍板人不在 service_admin_ids 拒跑）。"""
+    ingest(DeciderIsOther([3]))
+    j = R.read_ledger()["jobs"][A.refresh_key(RID, REQ)]
+    assert R.ineligible_reason(j, cfg()) is None
+    assert R.refresh_ineligible(j, cfg()) is None
 
 
 def _claimed_at_verify(svc, base):
