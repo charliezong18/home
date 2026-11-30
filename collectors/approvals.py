@@ -356,6 +356,13 @@ def ingest_service(data, ev, http, token):
     decs = http("GET", f"/api/v1/reviews/{rid}/decisions", token) or {}
     decs = decs.get("items", decs) if isinstance(decs, dict) else decs
     me = next((d for d in decs or [] if d.get("id") == did), {})
+    # N-2：只把 owner（Charlie）对当前版本下的判交给定范围模型。服务 GET /decisions 的每条只有 decider.id、没有 is_owner，
+    # owner 的 id 取自本事件 data.decided_by（owner_gate 已核 is_owner is True）；当前版本 = 本事件 revision_no
+    # （owner_gate 已核 is_current_revision is True）。拍板人 / 受邀人的判一律剔除；拿不到 owner id 就一条都不给（fail-closed）。
+    who = (ev.get("data") or {}).get("decided_by")
+    owner_id = who.get("id") if isinstance(who, dict) and who.get("is_owner") is True else None
+    owner_decs = [d for d in decs or [] if owner_id and isinstance(d.get("decider"), dict)
+                  and d["decider"].get("id") == owner_id and d.get("revision_no") == rev]
     data["jobs"][k] = {
         "decider": me.get("decider") or None,
         **base, "state": "pending", "state_zh": STATES["pending"],
@@ -364,8 +371,9 @@ def ingest_service(data, ev, http, token):
         or None,
         "destination": None,
         "decisions": [{"id": d.get("id"), "where": "decision", "at": d.get("created_at"), "path": None,
+                       "author": f"{CHARLIE}（owner {owner_id}）",
                        "body": json.dumps({x: d.get(x) for x in ("verdict", "answers", "note")}, ensure_ascii=False)[:2000]}
-                      for d in decs or []],
+                      for d in owner_decs],
         "owner_session": None, "owner_reason": "门下服务来源，无 Hermes 会话归属",
         "task_id": None, "evidence": None, "block_reason": None,
         "history": [{"at": iso(now()), "to": "pending", "by": "scan"}], "event_ids": [], "writeback": None,
@@ -393,7 +401,8 @@ def ingest_refresh(data, ev, http, token):
         "key": k, "kind": "refresh", "source": SERVICE, "repo": SERVICE, "pr": None, "review_id": rid,
         "request_id": req, "note": me.get("note"), "title": rv.get("title") or ev.get("review_title"),
         "web_url": rv.get("web_url"), "revision_no_at_request": rv.get("current_revision_no"),
-        "decider": rv.get("decider") or None, "merge_sha": None, "merged_at": ev["created_at"], "merged_by": None,
+        # N-6/N7：存发起人（事件 data.requested_by，owner_gate 已核 is_owner），不再存该折拍板人
+        "requested_by": (ev.get("data") or {}).get("requested_by"), "merge_sha": None, "merged_at": ev["created_at"], "merged_by": None,
         "labels_at_merge": [l if isinstance(l, str) else l.get("name") for l in rv.get("labels") or []],
         "detected_at": iso(now()), "state": "pending", "state_zh": STATES["pending"],
         "merge_is_authorization": False, "authorized_scope": None, "pending_decisions": None, "destination": None,

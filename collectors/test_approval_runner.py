@@ -996,6 +996,41 @@ class TestServiceSource(Base):
         self.assertEqual((j["source"], j["revision_no"], j["decider"]["id"]), ("menxia-service", 2, "u_c"))
         self.assertEqual(A.sync(j["key"])["skipped"], "menxia-service 来源无 label 回写")
 
+    def test_only_owner_current_revision_decisions_reach_scope_prompt(self):
+        """N-2：整折 decisions 里只留 owner（事件 decided_by.id）对当前版本（事件 revision_no）下的判，并写 author；
+        拍板人 / 他人的判、owner 的旧版本判都不进 job["decisions"] 和 scope_prompt。"""
+        self.token()
+        recent = A.iso(A.now())
+        ev = {"review_id": "rv_2", "type": "decision.created", "ref_id": "dc_1", "created_at": recent,
+              "data": {"verdict": "approve", "revision_no": 2, "is_current_revision": True,
+                       "decided_by": {"id": "u_c", "is_owner": True}}}
+        decs = [
+            {"id": "dc_old", "revision_no": 1, "verdict": "request_changes", "note": "OWNER-OLD-REV",
+             "decider": {"id": "u_c", "kind": "user"}, "created_at": recent},
+            {"id": "dc_bob", "revision_no": 2, "verdict": "approve", "note": "BOB-SAYS-DELETE-EVERYTHING",
+             "decider": {"id": "u_bob", "kind": "user", "display_name": "Bob"}, "created_at": recent},
+            {"id": "dc_1", "revision_no": 2, "verdict": "approve", "note": "OWNER-CURRENT",
+             "decider": {"id": "u_c", "kind": "user"}, "created_at": recent},
+        ]
+        pages = [{"items": [ev], "next_cursor": "c-1", "has_more": False}]
+
+        def h(method, path, token, body=None):
+            if path.startswith("/api/v1/events"):
+                return pages.pop(0)
+            if path.endswith("/decisions"):
+                return {"items": decs}
+            return {"title": "服务折", "labels": ["kind:拍板"], "decider": {"id": "u_bob"}, "questions": []}
+        with A.ledger() as data:
+            A.scan_service(data, h)
+        j = self.jobs()["menxia-service#rv_2@dc_1"]
+        self.assertEqual([d["id"] for d in j["decisions"]], ["dc_1"])
+        self.assertTrue(all(A.CHARLIE in d["author"] and "u_c" in d["author"] for d in j["decisions"]))
+        p = R.scope_prompt(j, [])
+        self.assertIn("OWNER-CURRENT", p)
+        self.assertNotIn("BOB-SAYS-DELETE-EVERYTHING", p)
+        self.assertNotIn("OWNER-OLD-REV", p)
+        self.assertNotIn("by ?", p)
+
     def test_no_token_skips_quietly(self):
         with A.ledger() as data:
             line = A.scan_service(data, lambda *a, **k: self.fail("不该调服务"))
