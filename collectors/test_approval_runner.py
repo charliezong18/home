@@ -984,7 +984,8 @@ class TestServiceSource(Base):
             if path.startswith("/api/v1/events"):
                 return pages.pop(0)
             if path.endswith("/decisions"):
-                return {"items": [{"id": "dc_1", "verdict": "approve", "decider": {"id": "u_c", "kind": "user"}}]}
+                return {"items": [{"id": "dc_1", "verdict": "approve", "revision_no": 2,
+                                   "decider": {"id": "u_c", "kind": "user"}}]}
             return {"title": "服务折", "labels": ["kind:拍板"],
                     "questions": [{"id": "q1", "prompt": "做吗？", "kind": "single_choice",
                                    "options": [{"id": "y", "label": "做"}, {"id": "n", "label": "不做"}]}]}
@@ -994,7 +995,38 @@ class TestServiceSource(Base):
         j = self.jobs()["menxia-service#rv_1@dc_1"]
         self.assertEqual(j["pending_decisions"], "1) 做吗？")  # 服务端字段叫 prompt，不是整个 dict
         self.assertEqual((j["source"], j["revision_no"], j["decider"]["id"]), ("menxia-service", 2, "u_c"))
+        self.assertEqual((j["state"], j["block_reason"], [d["id"] for d in j["decisions"]]), ("pending", None, ["dc_1"]))
         self.assertEqual(A.sync(j["key"])["skipped"], "menxia-service 来源无 label 回写")
+
+    def test_no_owner_id_or_no_owner_current_decision_blocks_job(self):
+        """revb2 Fable F8 / agy F-7：拿不到 owner id（decided_by 缺失 / is_owner 非 True / id 空），或 owner 当前版本
+        一条判都没有（含事件缺 revision_no），单直接 blocked + block_reason、decisions 为空，不进 pending。"""
+        self.token()
+        recent = A.iso(A.now())
+        owner_dec = {"id": "dc_x", "revision_no": 2, "verdict": "approve", "note": "N",
+                     "decider": {"id": "u_c", "kind": "user"}, "created_at": recent}
+        cases = {
+            "no_decided_by": ({"verdict": "approve", "revision_no": 2}, [owner_dec]),
+            "is_owner_str": ({"verdict": "approve", "revision_no": 2, "decided_by": {"id": "u_c", "is_owner": "true"}},
+                             [owner_dec]),
+            "id_none": ({"verdict": "approve", "revision_no": 2, "decided_by": {"id": None, "is_owner": True}},
+                        [owner_dec]),
+            "no_current_rev_dec": ({"verdict": "approve", "revision_no": 3, "decided_by": {"id": "u_c", "is_owner": True}},
+                                   [owner_dec]),
+            "rev_none": ({"verdict": "approve", "decided_by": {"id": "u_c", "is_owner": True}},
+                         [dict(owner_dec, revision_no=None)]),
+        }
+        for i, (name, (evdata, decs)) in enumerate(cases.items()):
+            rid = f"rv_b{i}"
+            ev = {"review_id": rid, "type": "decision.created", "ref_id": "dc_x", "created_at": recent, "data": evdata}
+            h = lambda method, path, token, body=None, decs=decs: (
+                {"items": decs} if path.endswith("/decisions") else {"title": "t", "labels": ["kind:拍板"]})
+            with A.ledger() as data:
+                self.assertEqual(A.ingest_service(data, ev, h, "FIXTURE"), "new-job", name)
+            j = self.jobs()[f"menxia-service#{rid}@dc_x"]
+            self.assertEqual(j["state"], "blocked", name)
+            self.assertIn("fail-closed", j["block_reason"] or "", name)
+            self.assertEqual(j["decisions"], [], name)
 
     def test_only_owner_current_revision_decisions_reach_scope_prompt(self):
         """N-2：整折 decisions 里只留 owner（事件 decided_by.id）对当前版本（事件 revision_no）下的判，并写 author；
