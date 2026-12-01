@@ -1740,6 +1740,29 @@ def do_dispatch(job, cfg, deps):
 
 # ---------- ③ worker 退出 → 集成 → 核验 ----------
 
+FAILURE_BRIEF_MAX = 200
+
+
+def failure_brief(res):
+    """F2：worker 异常结束时的「[类别] 报错原文前 200 字」（已擦凭据，/Users/<名>/ → ~/）。
+    claude CLI 把真实错误（API 安全拦截 / API 报错 / …）放在 result 里，stderr 常是空的——11-29「更新折」就丢在这里。"""
+    if not isinstance(res, dict) or not res:
+        return ""
+    text = str(res.get("result") or "")
+    if res.get("stop_reason") == "refusal" or "safeguards flagged" in text:
+        cat = "api_refusal"
+    elif res.get("terminal_reason") == "api_error" or text.startswith("API Error"):
+        cat = "api_error"
+    elif res.get("subtype") and res.get("subtype") != "success":
+        cat = str(res["subtype"])[:40]
+    else:
+        cat = "worker_error"
+    text = re.sub(r"\s+", " ", re.sub(r"/(?:Users|home)/[^/\s]+/", "~/", scrub(text)[0])).strip()
+    if len(text) > FAILURE_BRIEF_MAX:
+        text = text[:FAILURE_BRIEF_MAX] + "…"
+    return f"[{cat}] {text}".strip()
+
+
 def evaluate_run(disp):
     exit_code = None
     try:
@@ -1773,6 +1796,9 @@ def evaluate_run(disp):
         why = f"权限被拒 {len(base['denials'])} 次：" + scrub(json.dumps(base["denials"], ensure_ascii=False))[0][:500]
     elif res.get("subtype") != "success" or res.get("is_error") or exit_code not in (None, 0):
         why = f"worker 未正常结束（subtype={res.get('subtype')} is_error={res.get('is_error')} exit={exit_code}）"
+        brief = failure_brief(res)
+        if brief:
+            why = f"{brief}；{why}"
     elif not st:
         why = "worker 报告没有 AUTOEXEC_STATUS 结构化结论"
     elif st.get("tests_passed") is False:
@@ -2364,7 +2390,7 @@ def refresh_fail(job, deps, err):
     if read_ledger()["jobs"][key]["state"] in ("pending", "executing", "verifying"):
         A.transition(key, "blocked", reason=err, by="autoexec", event_id=f"refresh-failed-{key}")
     patch(key, phase="closed", closed_at=A.iso(now()), error=err)
-    return f"门下更新：未更新 {job.get('title')}——{err[:200]} {link(job)}"
+    return f"门下更新：未更新 {job.get('title')}——{err[:400]} 重试：在门下点「更新」{link(job)}"
 
 
 def claim_refresh(key):
@@ -2634,7 +2660,7 @@ def do_refresh_verify(job, cfg, deps):
     if read_ledger()["jobs"][key]["state"] in ("pending", "executing", "verifying"):
         A.transition(key, "blocked", reason=err, by="autoexec", event_id=f"refresh-failed-{key}")
     patch(key, phase="closed", closed_at=A.iso(now()), error=err)
-    return f"门下更新：未更新 {job.get('title')}——{err[:200]} {link(job)}"
+    return f"门下更新：未更新 {job.get('title')}——{err[:400]} 重试：在门下点「更新」{link(job)}"
 
 
 # ---------- 一轮 ----------

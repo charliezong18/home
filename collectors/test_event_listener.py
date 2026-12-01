@@ -207,6 +207,13 @@ class TestDelivery(Base):
         L.loop(self.state, self.d, wait=0, once=True)
         self.assertEqual(self.d.runner_calls(), [])  # 没有在办单不调
 
+    def test_idle_tick_keeps_failure_reason_and_retry_link(self):
+        """F2：runner 的失败行（带 [类别] 原因 + 重试链接）不能被日志截到 300 字切掉。"""
+        self.d.active = True
+        self.d.run_out = "门下更新：未更新 折——" + "因" * 500 + " 重试：在门下点「更新」https://x/r/rv_1\n"
+        line = L.idle_tick(self.d)
+        self.assertTrue(line.endswith("重试：在门下点「更新」https://x/r/rv_1"), line[-80:])
+
     def test_dry_ack_patches_running_without_runner(self):
         self.svc.script = [(200, {"items": [refresh_ev("rfr_9")], "next_cursor": "c1"})]
         L.poll_once(self.state, self.d, mode="dry-ack", wait=0)

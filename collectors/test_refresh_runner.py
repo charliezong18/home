@@ -609,10 +609,11 @@ class SubmitService(FakeService):
         return [b for m, p, b in self.calls if m == "POST"]
 
 
-def _finish_run(disp, result, denials=None, subtype="success", rc=0):
+def _finish_run(disp, result, denials=None, subtype="success", rc=0, extra=None):
     os.makedirs(os.path.dirname(disp["output_json"]), exist_ok=True)
     with open(disp["output_json"], "w") as f:
-        json.dump({"type": "result", "subtype": subtype, "result": result, "permission_denials": denials or []}, f)
+        json.dump(dict({"type": "result", "subtype": subtype, "result": result, "permission_denials": denials or []},
+                       **(extra or {})), f)
     with open(disp["exit_file"], "w") as f:
         f.write(str(rc))
 
@@ -650,6 +651,35 @@ def test_research_not_ok_does_not_launch_writer(state, case):
     assert j["autoexec"]["phase"] == "r_verify" and "调研步失败" in j["autoexec"]["worker"]
     assert len(deps.launches) == 1
     assert not os.path.exists(os.path.join(R.work_dir(key), "write.dispatch.json"))
+
+
+REFUSAL = ("API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup). "
+           "Try rephrasing the request. 现场 /Users/someone/Developer/x.md " + "长" * 300)
+
+
+def test_research_api_refusal_reason_reaches_notification_and_service(state):
+    """F2 回归（11-29「更新折」）：worker is_error=True、exit 1、stderr/worker.log 全空，真实原因只在 run json 的 result。
+    旧实现只报 subtype/is_error/exit；现在失败通知与服务端 error 都带「[类别] 报错原文」，并给重试入口。"""
+    svc = SubmitService([3, 3])
+    key, c, deps = _research_exited(state, svc, REFUSAL, rc=1,
+                                    extra={"is_error": True, "stop_reason": "refusal", "terminal_reason": "api_error"})
+    j = R.read_ledger()["jobs"][key]
+    assert j["autoexec"]["phase"] == "r_verify"
+    out = R.advance(j, c, deps)
+    assert out.startswith("门下更新：未更新 会过时的折——")
+    assert "[api_refusal] API Error: Opus 5.5's safeguards flagged" in out
+    assert "someone" not in out and "~/Developer/x.md" in out
+    assert f"重试：在门下点「更新」https://x/r/{RID}" in out
+    last = svc.patches()[-1]
+    assert last["status"] == "failed" and "[api_refusal]" in last["error"] and "someone" not in last["error"]
+
+
+def test_failure_brief_trims_and_classifies():
+    b = R.failure_brief({"subtype": "success", "is_error": True, "stop_reason": "refusal", "result": REFUSAL})
+    assert b.startswith("[api_refusal] ") and len(b) <= len("[api_refusal] ") + R.FAILURE_BRIEF_MAX + 1
+    assert R.failure_brief({"terminal_reason": "api_error", "result": "API Error: 529"}) == "[api_error] API Error: 529"
+    assert R.failure_brief({"subtype": "error_max_turns", "result": ""}) == "[error_max_turns]"
+    assert R.failure_brief({"result": "GH_TOKEN=ghp_" + "a1" * 20}).count("ghp_" + "a1" * 20) == 0
 
 
 def _at_writer(state, svc):

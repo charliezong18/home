@@ -232,7 +232,8 @@ def idle_tick(deps):
         return None
     py = sys.executable or "python3"
     rc, out, err = deps.run([py, os.path.join(HERE, "approval_runner.py")])
-    return f"idle tick runner rc={rc}" + (f": {(out or err).strip()[:300]}" if (out or err).strip() else "")
+    # F2：runner 失败行带「[类别] 原因 + 重试链接」，300 字会切掉原因和链接；放宽到 2000（只是日志，runner 已擦凭据）
+    return f"idle tick runner rc={rc}" + (f": {(out or err).strip()[:2000]}" if (out or err).strip() else "")
 
 
 def backoff_delay(failures, cap):
