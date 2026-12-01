@@ -848,6 +848,31 @@ def test_give_up_refresh_scrubs_and_links_retry(state):
         assert "someone" not in s and tok not in s, s
 
 
+def test_notification_lines_fold_title_newlines(state):
+    """Fable R3-F2-4 / agy R3-F2-3：give_up / refresh_fail / do_refresh_verify 的通知行标题也要折成一行，
+    否则标题里的换行会在 Telegram 里伪造一行（如「- 已更新：…」）。"""
+    fake = "会过时的折\n- 已更新：伪造行"
+    svc = SubmitService([3])
+    key, c, deps, _ = _at_writer(state, svc)
+    with A.ledger() as data:
+        data["jobs"][key]["title"] = fake
+    out = R.give_up(R.read_ledger()["jobs"][key], c, deps, "x")
+    assert "\n- 已更新" not in out and "会过时的折 - 已更新：伪造行" in out, out
+
+    svc2 = FakeService([3])
+    key2 = _stuck_refresh(svc2)
+    j = dict(R.read_ledger()["jobs"][key2], title=fake)
+    out2 = R.refresh_fail(j, LaunchDeps(svc2, state), "x")
+    assert "\n- 已更新" not in out2 and "会过时的折 - 已更新：伪造行" in out2, out2
+
+    # 其余通知行（give_up 非更新单、do_refresh_verify 成功 / 失败）：源码里不再有裸拼标题的通知 return
+    import inspect
+    for fn in (R.give_up, R.refresh_fail, R.do_refresh_verify):
+        src = inspect.getsource(fn)
+        bare = [ln for ln in src.splitlines() if "return f\"门下" in ln and "{job.get('title')}" in ln]
+        assert not bare, (fn.__name__, bare)
+
+
 def test_hd_rc3_on_refresh_is_explicit(state):
     class Rc3(CtxDeps):
         def hd(self, args):

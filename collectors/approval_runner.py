@@ -1733,10 +1733,10 @@ def do_dispatch(job, cfg, deps):
     disp = ensure_dispatch(job, scope, cfg, deps, wt, git_read=git_read)
     if not still_mine(key):  # launch 前再核一次：只有 executing 且 owner/task_id 是自己才启动
         patch(key, phase="closed", closed_at=A.iso(now()), note="launch 前发现单子已被他人接手/改状态，未启动 worker")
-        return f"门下自动执行：{job.get('title')} 已被他人接手，未启动 worker"
+        return f"门下自动执行：{one_line(job.get('title'))} 已被他人接手，未启动 worker"
     pid = launch(job, disp, deps)
     patch(key, phase="launched", pid=pid, launched_at=A.iso(now()), repo=repo, worktree=wt)
-    return f"门下自动执行：开始 {job.get('title')}（{disp['task_id']}）{link(job)}"
+    return f"门下自动执行：开始 {one_line(job.get('title'))}（{disp['task_id']}）{link(job)}"
 
 
 # ---------- ③ worker 退出 → 集成 → 核验 ----------
@@ -2209,7 +2209,7 @@ def finish(job, cfg, deps):
     except Exception as e:  # noqa: BLE001 — label 回写失败不影响收尾，手动 approvals.py sync 补
         patch(key, sync_error=str(e)[:200])
     patch(key, phase="closed", closed_at=A.iso(now()))
-    return (f"门下自动执行：{'完成' if o['ok'] else '卡住'} {job.get('title')}——{o['summary']} {link(job)}"
+    return (f"门下自动执行：{'完成' if o['ok'] else '卡住'} {one_line(job.get('title'))}——{o['summary']} {link(job)}"
             f"\n  报告：{report_ref(read_ledger()['jobs'][key])}")
 
 
@@ -2230,7 +2230,7 @@ def give_up(job, cfg, deps, err):
         if read_ledger()["jobs"][key]["state"] in ("pending", "executing", "verifying"):
             A.transition(key, "blocked", reason=reason[:1500], by="autoexec", event_id=f"giveup-{key}")
         patch(key, phase="closed", closed_at=A.iso(now()), error=reason[:1500])
-        return f"门下更新：卡住 {job.get('title')}——{reason[:200]} 重试：在门下点「更新」{link(job)}"
+        return f"门下更新：卡住 {one_line(job.get('title'))}——{reason[:200]} 重试：在门下点「更新」{link(job)}"
     o = dict(a.get("outcome") or {"result": "", "prs": [], "needs_charlie": []}, ok=False, reason=reason,
              summary=f"执行器放弃（{a.get('phase')}）")
     rpath = report_path(job, cfg)
@@ -2244,7 +2244,7 @@ def give_up(job, cfg, deps, err):
         A.transition(key, "blocked", reason=reason[:1500], evidence=f"报告 {rpath}", by="autoexec",
                      event_id=f"giveup-{key}")
     patch(key, phase="closed", closed_at=A.iso(now()), outcome=o, report=rpath)
-    return f"门下自动执行：卡住 {job.get('title')}——{reason[:200]} {link(job)}\n  报告：{report_ref(job)}"
+    return f"门下自动执行：卡住 {one_line(job.get('title'))}——{reason[:200]} {link(job)}\n  报告：{report_ref(job)}"
 
 
 # ---------- 门下「更新」单（kind=refresh，服务 D-19） ----------
@@ -2414,7 +2414,7 @@ def refresh_fail(job, deps, err):
     if read_ledger()["jobs"][key]["state"] in ("pending", "executing", "verifying"):
         A.transition(key, "blocked", reason=err, by="autoexec", event_id=f"refresh-failed-{key}")
     patch(key, phase="closed", closed_at=A.iso(now()), error=err)
-    return f"门下更新：未更新 {job.get('title')}——{err[:400]} 重试：在门下点「更新」{link(job)}"
+    return f"门下更新：未更新 {one_line(job.get('title'))}——{err[:400]} 重试：在门下点「更新」{link(job)}"
 
 
 def claim_refresh(key):
@@ -2473,7 +2473,7 @@ def do_refresh_dispatch(job, cfg, deps):
         return ""
     pid = launch(job, disp, deps)
     patch(key, phase="r_launched", pid=pid, launched_at=A.iso(now()), worker_task=tid)
-    return f"门下更新：开始 {job.get('title')}（{disp['task_id']}）{link(job)}"
+    return f"门下更新：开始 {one_line(job.get('title'))}（{disp['task_id']}）{link(job)}"
 
 
 def hd_sandboxed(deps, tid, question, context, settings, hd_tools, box):
@@ -2678,13 +2678,13 @@ def do_refresh_verify(job, cfg, deps):
         A.transition(key, "done", evidence=f"门下服务 current_revision_no {base} → {cur}", by="autoexec",
                      event_id=f"done-{key}")
         patch(key, phase="closed", closed_at=A.iso(now()), result_revision_no=cur)
-        return f"门下更新：已更新：{job.get('title')}（v{cur}）{link(job)}"
+        return f"门下更新：已更新：{one_line(job.get('title'))}（v{cur}）{link(job)}"
     err = fail_text(f"没有新版本（派工前 v{base}，现在 v{cur}）；worker：{a.get('worker') or '无'}")[:1500]
     refresh_patch(job, deps, status="failed", error=err)
     if read_ledger()["jobs"][key]["state"] in ("pending", "executing", "verifying"):
         A.transition(key, "blocked", reason=err, by="autoexec", event_id=f"refresh-failed-{key}")
     patch(key, phase="closed", closed_at=A.iso(now()), error=err)
-    return f"门下更新：未更新 {job.get('title')}——{err[:400]} 重试：在门下点「更新」{link(job)}"
+    return f"门下更新：未更新 {one_line(job.get('title'))}——{err[:400]} 重试：在门下点「更新」{link(job)}"
 
 
 # ---------- 一轮 ----------
@@ -2774,7 +2774,7 @@ def run_once(cfg, deps=None, dry_run=False, only=None):
                         outs.append(give_up(j, cfg, deps, err))
                     except (Exception, SystemExit) as e2:  # noqa: BLE001
                         patch(cur["key"], phase="closed", closed_at=A.iso(now()), last_error=f"放弃时也出错：{e2}")
-                        outs.append(f"门下自动执行：卡住 {cur.get('title')}——{err}")
+                        outs.append(f"门下自动执行：卡住 {one_line(cur.get('title'))}——{err}")
                 else:
                     outs.append(f"门下自动执行：本轮出错（第 {ax(j)['errors']}/{cfg['retry_limit']} 次），下轮重试（{err}）")
                     break
