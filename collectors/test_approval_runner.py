@@ -1163,6 +1163,20 @@ class TestDigest(Base):
         self.assertIn("没更新成：某文档——没有新版本", out)
         self.assertNotIn("/Users/", out)
 
+    def test_refresh_failed_line_scrubs_truncates_and_links_retry(self):
+        """F2（agy F2-05）：真正推 Telegram 的是这份汇报：失败行先擦凭据/路径再截 200 字，行末带重试链接。"""
+        tok = "ghp_" + "a1" * 20
+        err = "[api_error] API Error: cwd=/Users/someone " + "x" * 150 + " " + tok + " " + "尾" * 300
+        j = self._refresh_job("blocked", error=err, h={"reason": "r"})
+        j["web_url"] = "https://svc.example/r/rv_5"
+        self.seed(j)
+        out, _ = D.digest(self.cfg)
+        self.assertIn("没更新成：某文档——[api_error] API Error:", out)
+        self.assertNotIn("ghp_", out)          # 先截断会留下 ghp_a1a1… 前缀
+        self.assertNotIn("someone", out)
+        self.assertNotIn("尾" * 250, out)      # 截到 200 字
+        self.assertTrue(out.rstrip().endswith("重试：在门下点「更新」https://svc.example/r/rv_5"), out[-80:])
+
 
 class TestOnlyFilter(Base):
     """--only KEY（event_listener 事件触发）：开新单只看这一张；不合格 / 不存在就什么都不开。"""

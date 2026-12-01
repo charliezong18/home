@@ -449,7 +449,8 @@ def approved_at(job):
 
 def link(job):
     if job.get("source") == A.SERVICE:
-        return job.get("web_url") or f"{A.SERVICE_BASE}/reviews/{job.get('review_id')}"
+        # 兜底走浏览器页 /r/:id（服务上 /reviews/:id 只有 /api/v1 下的 JSON 接口，没有页面 → 404）
+        return job.get("web_url") or f"{A.SERVICE_BASE.rstrip('/')}/r/{job.get('review_id')}"
     return f"https://menxia-reader.github.io/menxia/?pr={job['pr']}"
 
 
@@ -1741,11 +1742,27 @@ def do_dispatch(job, cfg, deps):
 # ---------- ③ worker 退出 → 集成 → 核验 ----------
 
 FAILURE_BRIEF_MAX = 200
+FAILURE_FIXED_NOTE = {"error_max_turns": "回合用完", "error_during_execution": "执行中出错", "worker_error": "worker 异常结束"}
+
+
+def fail_text(text):
+    """失败原因外发前（通知 / 服务端 error / 台账）统一擦：URL 里的 user:pass@、/Users/<名>（有无尾斜杠都算）→ ~、令牌形状的串。
+    只擦不截；要截断的调用方在这之后再截（先截会把令牌切到正则下限以下、漏出前缀）。"""
+    text = re.sub(r"(https?://)[^/@\s]+@", r"\1[已擦除]@", str(text or ""))
+    text = re.sub(r"/(?:Users|home)/[^/\s]+", "~", text)
+    return scrub(text)[0]
+
+
+def clip(text, n=FAILURE_BRIEF_MAX):
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:n] + "…" if len(text) > n else text
 
 
 def failure_brief(res):
-    """F2：worker 异常结束时的「[类别] 报错原文前 200 字」（已擦凭据，/Users/<名>/ → ~/）。
-    claude CLI 把真实错误（API 安全拦截 / API 报错 / …）放在 result 里，stderr 常是空的——11-29「更新折」就丢在这里。"""
+    """F2（menxia-service D-31）：worker 异常结束时的「[类别] …」。
+    claude CLI 把真实错误（API 安全拦截 / API 报错 / …）放在 result 里，stderr 常是空的——11-29「更新折」就丢在这里。
+    只有 api_refusal / api_error 附报错原文（先擦后截 200 字）；其余类别只给固定说明：max_turns / worker_error 时
+    result 是模型最后一段输出，可能是折子正文或本机私人内容。"""
     if not isinstance(res, dict) or not res:
         return ""
     text = str(res.get("result") or "")
@@ -1754,13 +1771,12 @@ def failure_brief(res):
     elif res.get("terminal_reason") == "api_error" or text.startswith("API Error"):
         cat = "api_error"
     elif res.get("subtype") and res.get("subtype") != "success":
-        cat = str(res["subtype"])[:40]
+        cat = re.sub(r"[^a-z0-9_]", "", str(res["subtype"]).lower())[:40] or "worker_error"
     else:
         cat = "worker_error"
-    text = re.sub(r"\s+", " ", re.sub(r"/(?:Users|home)/[^/\s]+/", "~/", scrub(text)[0])).strip()
-    if len(text) > FAILURE_BRIEF_MAX:
-        text = text[:FAILURE_BRIEF_MAX] + "…"
-    return f"[{cat}] {text}".strip()
+    if cat not in ("api_refusal", "api_error"):
+        return f"[{cat}] {FAILURE_FIXED_NOTE.get(cat, 'worker 异常结束')}"
+    return f"[{cat}] {clip(fail_text(text))}".strip()
 
 
 def evaluate_run(disp):
@@ -2199,14 +2215,15 @@ def give_up(job, cfg, deps, err):
         cleanup_worktree(job, cfg, deps)
     reason = f"阶段 {a.get('phase')} 连续出错 {a.get('errors')} 次，放弃：{err}"
     if is_refresh(job):  # 「更新」单：服务里标 failed（尽力）→ blocked → 关单，不写报告
+        reason = fail_text(reason)  # F2：外发（服务端 error / 通知）前先擦路径与凭据，再截断
         try:
             refresh_patch(job, deps, status="failed", error=reason[:1500])
         except Exception as e:  # noqa: BLE001
-            reason += f"（回报服务 failed 也失败：{str(e)[:100]}）"
+            reason += f"（回报服务 failed 也失败：{fail_text(str(e))[:100]}）"
         if read_ledger()["jobs"][key]["state"] in ("pending", "executing", "verifying"):
             A.transition(key, "blocked", reason=reason[:1500], by="autoexec", event_id=f"giveup-{key}")
         patch(key, phase="closed", closed_at=A.iso(now()), error=reason[:1500])
-        return f"门下更新：卡住 {job.get('title')}——{reason[:200]} {link(job)}"
+        return f"门下更新：卡住 {job.get('title')}——{reason[:200]} 重试：在门下点「更新」{link(job)}"
     o = dict(a.get("outcome") or {"result": "", "prs": [], "needs_charlie": []}, ok=False, reason=reason,
              summary=f"执行器放弃（{a.get('phase')}）")
     rpath = report_path(job, cfg)
@@ -2382,11 +2399,11 @@ def refresh_brief(job, cfg, base_no, paths=()):
 
 def refresh_fail(job, deps, err):
     """「更新」单启动前就失败：服务 PATCH failed → blocked → 关单，不启动 worker。"""
-    key, err = job["key"], err[:1500]
+    key, err = job["key"], fail_text(err)[:1500]  # F2：异常文本常带本机路径，先擦后截
     try:
         refresh_patch(job, deps, status="failed", error=err)
     except Exception as e:  # noqa: BLE001
-        err = f"{err}（回报服务 failed 也失败：{str(e)[:100]}）"[:1500]
+        err = f"{err}（回报服务 failed 也失败：{fail_text(str(e))[:100]}）"[:1500]
     if read_ledger()["jobs"][key]["state"] in ("pending", "executing", "verifying"):
         A.transition(key, "blocked", reason=err, by="autoexec", event_id=f"refresh-failed-{key}")
     patch(key, phase="closed", closed_at=A.iso(now()), error=err)
@@ -2655,7 +2672,7 @@ def do_refresh_verify(job, cfg, deps):
                      event_id=f"done-{key}")
         patch(key, phase="closed", closed_at=A.iso(now()), result_revision_no=cur)
         return f"门下更新：已更新：{job.get('title')}（v{cur}）{link(job)}"
-    err = f"没有新版本（派工前 v{base}，现在 v{cur}）；worker：{a.get('worker') or '无'}"[:1500]
+    err = fail_text(f"没有新版本（派工前 v{base}，现在 v{cur}）；worker：{a.get('worker') or '无'}")[:1500]
     refresh_patch(job, deps, status="failed", error=err)
     if read_ledger()["jobs"][key]["state"] in ("pending", "executing", "verifying"):
         A.transition(key, "blocked", reason=err, by="autoexec", event_id=f"refresh-failed-{key}")

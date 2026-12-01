@@ -678,8 +678,32 @@ def test_failure_brief_trims_and_classifies():
     b = R.failure_brief({"subtype": "success", "is_error": True, "stop_reason": "refusal", "result": REFUSAL})
     assert b.startswith("[api_refusal] ") and len(b) <= len("[api_refusal] ") + R.FAILURE_BRIEF_MAX + 1
     assert R.failure_brief({"terminal_reason": "api_error", "result": "API Error: 529"}) == "[api_error] API Error: 529"
-    assert R.failure_brief({"subtype": "error_max_turns", "result": ""}) == "[error_max_turns]"
-    assert R.failure_brief({"result": "GH_TOKEN=ghp_" + "a1" * 20}).count("ghp_" + "a1" * 20) == 0
+    assert R.failure_brief({"subtype": "error_max_turns", "result": ""}) == "[error_max_turns] 回合用完"
+    assert R.failure_brief({"terminal_reason": "api_error", "result": "API Error: GH_TOKEN=ghp_" + "a1" * 20}).count("ghp_" + "a1" * 20) == 0
+
+
+def test_failure_brief_non_api_has_no_worker_text():
+    """F2（D-31 / Fable F2-2）：max_turns / worker_error 时 result 是模型最后的输出（可能是折子正文），不附原文。"""
+    assert R.failure_brief({"subtype": "error_max_turns", "result": "私密草稿"}) == "[error_max_turns] 回合用完"
+    b = R.failure_brief({"subtype": "success", "is_error": True, "result": "私密草稿"})
+    assert b.startswith("[worker_error]") and "私密" not in b
+
+
+def test_link_fallback_is_browser_route():
+    """agy F2-06：服务来源缺 web_url 时兜底链接要是浏览器页 /r/:id（/reviews/:id 在服务上没有页面路由）。"""
+    j = {"source": A.SERVICE, "review_id": "rv_9"}
+    assert R.link(j) == f"{A.SERVICE_BASE.rstrip('/')}/r/rv_9"
+
+
+def test_refresh_fail_scrubs_reason(state):
+    """agy F2-03④：启动前失败的异常文本可能带本机路径 / 令牌，通知与服务端 error 都要先擦。"""
+    svc = FakeService([3])
+    key = _stuck_refresh(svc)
+    j = R.read_ledger()["jobs"][key]
+    out = R.refresh_fail(j, LaunchDeps(svc, state), "启动前拉原文失败：[Errno 2] /Users/someone/x token=ghp_" + "a1" * 20)
+    assert "someone" not in out and "ghp_" not in out
+    last = svc.patches()[-1]
+    assert "someone" not in last["error"] and "ghp_" not in last["error"]
 
 
 def _at_writer(state, svc):
@@ -771,6 +795,20 @@ def test_submit_403_retries_then_gives_up_failed(state):
     assert j["state"] == "blocked" and j["autoexec"]["phase"] == "closed"
     assert svc.patches()[-1]["status"] == "failed" and "403" in svc.patches()[-1]["error"]
     assert "done" not in [p.get("status") for p in svc.patches()]
+
+
+def test_give_up_refresh_scrubs_and_links_retry(state):
+    """agy F2-03④ / F2-05：give_up 的「更新」单路径——服务端 error、台账、通知行都先擦路径/令牌，通知行带重试入口。"""
+    svc = SubmitService([3])
+    key, c, deps, _ = _at_writer(state, svc)
+    tok = "ghp_" + "a1" * 20
+    out = R.give_up(R.read_ledger()["jobs"][key], c, deps, f"OSError: /Users/someone/x 打不开 token={tok}")
+    assert out.startswith("门下更新：卡住") and "重试：在门下点「更新」" in out, out
+    last = svc.patches()[-1]
+    assert last["status"] == "failed"
+    j = R.read_ledger()["jobs"][key]
+    for s in (out, last["error"], j["autoexec"]["error"]):
+        assert "someone" not in s and tok not in s, s
 
 
 def test_hd_rc3_on_refresh_is_explicit(state):
