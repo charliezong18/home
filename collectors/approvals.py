@@ -294,7 +294,8 @@ def ingest(data, pr, gh=gh_json, db=None):
 # ---------- 门下服务来源（服务模式画可 = POST decisions verdict=approve） ----------
 
 SERVICE = "menxia-service"
-SERVICE_BASE = os.environ.get("MENXIA_SERVICE_BASE", "https://menxia-service.menxia-service.workers.dev")
+# 2026-12 服务换到 menxia.cc（menxia-service docs/DECISIONS.md D-29）；mxa_ 令牌不绑域名，换 base 不用重发
+SERVICE_BASE = os.environ.get("MENXIA_SERVICE_BASE", "https://menxia.cc")
 SERVICE_TOKEN_FILE = os.path.expanduser(os.environ.get("MENXIA_SERVICE_TOKEN_FILE",
                                                        "~/.config/menxia-service/runner.token"))
 
