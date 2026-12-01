@@ -449,7 +449,8 @@ def approved_at(job):
 
 def link(job):
     if job.get("source") == A.SERVICE:
-        return job.get("web_url") or f"{A.SERVICE_BASE}/reviews/{job.get('review_id')}"
+        # 兜底走浏览器页 /r/:id（服务上 /reviews/:id 只有 /api/v1 下的 JSON 接口，没有页面 → 404）
+        return job.get("web_url") or f"{A.SERVICE_BASE.rstrip('/')}/r/{job.get('review_id')}"
     return f"https://menxia-reader.github.io/menxia/?pr={job['pr']}"
 
 
@@ -1732,13 +1733,58 @@ def do_dispatch(job, cfg, deps):
     disp = ensure_dispatch(job, scope, cfg, deps, wt, git_read=git_read)
     if not still_mine(key):  # launch 前再核一次：只有 executing 且 owner/task_id 是自己才启动
         patch(key, phase="closed", closed_at=A.iso(now()), note="launch 前发现单子已被他人接手/改状态，未启动 worker")
-        return f"门下自动执行：{job.get('title')} 已被他人接手，未启动 worker"
+        return f"门下自动执行：{one_line(job.get('title'))} 已被他人接手，未启动 worker"
     pid = launch(job, disp, deps)
     patch(key, phase="launched", pid=pid, launched_at=A.iso(now()), repo=repo, worktree=wt)
-    return f"门下自动执行：开始 {job.get('title')}（{disp['task_id']}）{link(job)}"
+    return f"门下自动执行：开始 {one_line(job.get('title'))}（{disp['task_id']}）{link(job)}"
 
 
 # ---------- ③ worker 退出 → 集成 → 核验 ----------
+
+FAILURE_BRIEF_MAX = 200
+FAILURE_FIXED_NOTE = {"error_max_turns": "回合用完", "error_during_execution": "执行中出错", "worker_error": "worker 异常结束"}
+
+
+def fail_text(text):
+    """失败原因外发前（通知 / 服务端 error / 台账）统一擦：URL 里的 user:pass@、/Users/<名>（有无尾斜杠都算）→ ~、令牌形状的串。
+    只擦不截；要截断的调用方在这之后再截（先截会把令牌切到正则下限以下、漏出前缀）。"""
+    text = re.sub(r"(https?://)[^/@\s]+@", r"\1[已擦除]@", str(text or ""))
+    text = re.sub(r"/(?:Users|home)/[^/\s]+", "~", text)
+    return scrub(text)[0]
+
+
+def one_line(text):
+    """标题等进通知 / 汇报行前折叠空白：换行会在 Telegram 列表里伪造一行（agy F2-07）。"""
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def clip(text, n=FAILURE_BRIEF_MAX):
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:n] + "…" if len(text) > n else text
+
+
+def failure_brief(res):
+    """F2（menxia-service D-31）：worker 异常结束时的「[类别] …」。
+    claude CLI 把真实错误（API 安全拦截 / API 报错 / …）放在 result 里，stderr 常是空的——11-29「更新折」就丢在这里。
+    只有 api_refusal / api_error 附报错原文（先擦后截 200 字）；其余类别只给固定说明：max_turns / worker_error 时
+    result 是模型最后一段输出，可能是折子正文或本机私人内容。"""
+    if not isinstance(res, dict) or not res:
+        return ""
+    text = str(res.get("result") or "")
+    # R2-F2-2：类别只认结构化字段（stop_reason / terminal_reason / subtype），不看 result 子串——
+    # max_turns 时 result 是模型最后一段输出，碰巧含 safeguards flagged / API Error 也不能当 API 类附原文。
+    if res.get("stop_reason") == "refusal":
+        cat = "api_refusal"
+    elif res.get("terminal_reason") == "api_error":
+        cat = "api_error"
+    elif res.get("subtype") and res.get("subtype") != "success":
+        cat = re.sub(r"[^a-z0-9_]", "", str(res["subtype"]).lower())[:40] or "worker_error"
+    else:
+        cat = "worker_error"
+    if cat not in ("api_refusal", "api_error"):
+        return f"[{cat}] {FAILURE_FIXED_NOTE.get(cat, 'worker 异常结束')}"
+    return f"[{cat}] {clip(fail_text(text))}".strip()
+
 
 def evaluate_run(disp):
     exit_code = None
@@ -1773,6 +1819,9 @@ def evaluate_run(disp):
         why = f"权限被拒 {len(base['denials'])} 次：" + scrub(json.dumps(base["denials"], ensure_ascii=False))[0][:500]
     elif res.get("subtype") != "success" or res.get("is_error") or exit_code not in (None, 0):
         why = f"worker 未正常结束（subtype={res.get('subtype')} is_error={res.get('is_error')} exit={exit_code}）"
+        brief = failure_brief(res)
+        if brief:
+            why = f"{brief}；{why}"
     elif not st:
         why = "worker 报告没有 AUTOEXEC_STATUS 结构化结论"
     elif st.get("tests_passed") is False:
@@ -2160,7 +2209,7 @@ def finish(job, cfg, deps):
     except Exception as e:  # noqa: BLE001 — label 回写失败不影响收尾，手动 approvals.py sync 补
         patch(key, sync_error=str(e)[:200])
     patch(key, phase="closed", closed_at=A.iso(now()))
-    return (f"门下自动执行：{'完成' if o['ok'] else '卡住'} {job.get('title')}——{o['summary']} {link(job)}"
+    return (f"门下自动执行：{'完成' if o['ok'] else '卡住'} {one_line(job.get('title'))}——{o['summary']} {link(job)}"
             f"\n  报告：{report_ref(read_ledger()['jobs'][key])}")
 
 
@@ -2173,14 +2222,15 @@ def give_up(job, cfg, deps, err):
         cleanup_worktree(job, cfg, deps)
     reason = f"阶段 {a.get('phase')} 连续出错 {a.get('errors')} 次，放弃：{err}"
     if is_refresh(job):  # 「更新」单：服务里标 failed（尽力）→ blocked → 关单，不写报告
+        reason = fail_text(reason)  # F2：外发（服务端 error / 通知）前先擦路径与凭据，再截断
         try:
             refresh_patch(job, deps, status="failed", error=reason[:1500])
         except Exception as e:  # noqa: BLE001
-            reason += f"（回报服务 failed 也失败：{str(e)[:100]}）"
+            reason += f"（回报服务 failed 也失败：{fail_text(str(e))[:100]}）"
         if read_ledger()["jobs"][key]["state"] in ("pending", "executing", "verifying"):
             A.transition(key, "blocked", reason=reason[:1500], by="autoexec", event_id=f"giveup-{key}")
         patch(key, phase="closed", closed_at=A.iso(now()), error=reason[:1500])
-        return f"门下更新：卡住 {job.get('title')}——{reason[:200]} {link(job)}"
+        return f"门下更新：卡住 {one_line(job.get('title'))}——{reason[:200]} 重试：在门下点「更新」{link(job)}"
     o = dict(a.get("outcome") or {"result": "", "prs": [], "needs_charlie": []}, ok=False, reason=reason,
              summary=f"执行器放弃（{a.get('phase')}）")
     rpath = report_path(job, cfg)
@@ -2194,7 +2244,7 @@ def give_up(job, cfg, deps, err):
         A.transition(key, "blocked", reason=reason[:1500], evidence=f"报告 {rpath}", by="autoexec",
                      event_id=f"giveup-{key}")
     patch(key, phase="closed", closed_at=A.iso(now()), outcome=o, report=rpath)
-    return f"门下自动执行：卡住 {job.get('title')}——{reason[:200]} {link(job)}\n  报告：{report_ref(job)}"
+    return f"门下自动执行：卡住 {one_line(job.get('title'))}——{reason[:200]} {link(job)}\n  报告：{report_ref(job)}"
 
 
 # ---------- 门下「更新」单（kind=refresh，服务 D-19） ----------
@@ -2356,15 +2406,15 @@ def refresh_brief(job, cfg, base_no, paths=()):
 
 def refresh_fail(job, deps, err):
     """「更新」单启动前就失败：服务 PATCH failed → blocked → 关单，不启动 worker。"""
-    key, err = job["key"], err[:1500]
+    key, err = job["key"], fail_text(err)[:1500]  # F2：异常文本常带本机路径，先擦后截
     try:
         refresh_patch(job, deps, status="failed", error=err)
     except Exception as e:  # noqa: BLE001
-        err = f"{err}（回报服务 failed 也失败：{str(e)[:100]}）"[:1500]
+        err = f"{err}（回报服务 failed 也失败：{fail_text(str(e))[:100]}）"[:1500]
     if read_ledger()["jobs"][key]["state"] in ("pending", "executing", "verifying"):
         A.transition(key, "blocked", reason=err, by="autoexec", event_id=f"refresh-failed-{key}")
     patch(key, phase="closed", closed_at=A.iso(now()), error=err)
-    return f"门下更新：未更新 {job.get('title')}——{err[:200]} {link(job)}"
+    return f"门下更新：未更新 {one_line(job.get('title'))}——{err[:400]} 重试：在门下点「更新」{link(job)}"
 
 
 def claim_refresh(key):
@@ -2423,7 +2473,7 @@ def do_refresh_dispatch(job, cfg, deps):
         return ""
     pid = launch(job, disp, deps)
     patch(key, phase="r_launched", pid=pid, launched_at=A.iso(now()), worker_task=tid)
-    return f"门下更新：开始 {job.get('title')}（{disp['task_id']}）{link(job)}"
+    return f"门下更新：开始 {one_line(job.get('title'))}（{disp['task_id']}）{link(job)}"
 
 
 def hd_sandboxed(deps, tid, question, context, settings, hd_tools, box):
@@ -2608,11 +2658,11 @@ def recover_stuck_refresh(deps):
         try:
             refresh_patch(job, deps, status="failed", error=err)
         except Exception as e:  # noqa: BLE001 — 服务回报失败也要解开台账，免得永远卡住
-            err += f"（回报服务 failed 也失败：{str(e)[:100]}）"
+            err += f"（回报服务 failed 也失败：{clip(fail_text(e), 100)}）"  # agy R2：异常文本先擦后截
         if read_ledger()["jobs"][key]["state"] == "executing":
             A.transition(key, "blocked", reason=err, by="autoexec", event_id=f"stuck-refresh-{key}")
         patch(key, error=err, recovered_at=A.iso(now()))
-        out.append(f"门下更新：未更新 {job.get('title')}——{err} {link(job)}")
+        out.append(f"门下更新：未更新 {one_line(job.get('title'))}——{err} {link(job)}")
     return out
 
 
@@ -2628,13 +2678,13 @@ def do_refresh_verify(job, cfg, deps):
         A.transition(key, "done", evidence=f"门下服务 current_revision_no {base} → {cur}", by="autoexec",
                      event_id=f"done-{key}")
         patch(key, phase="closed", closed_at=A.iso(now()), result_revision_no=cur)
-        return f"门下更新：已更新：{job.get('title')}（v{cur}）{link(job)}"
-    err = f"没有新版本（派工前 v{base}，现在 v{cur}）；worker：{a.get('worker') or '无'}"[:1500]
+        return f"门下更新：已更新：{one_line(job.get('title'))}（v{cur}）{link(job)}"
+    err = fail_text(f"没有新版本（派工前 v{base}，现在 v{cur}）；worker：{a.get('worker') or '无'}")[:1500]
     refresh_patch(job, deps, status="failed", error=err)
     if read_ledger()["jobs"][key]["state"] in ("pending", "executing", "verifying"):
         A.transition(key, "blocked", reason=err, by="autoexec", event_id=f"refresh-failed-{key}")
     patch(key, phase="closed", closed_at=A.iso(now()), error=err)
-    return f"门下更新：未更新 {job.get('title')}——{err[:200]} {link(job)}"
+    return f"门下更新：未更新 {one_line(job.get('title'))}——{err[:400]} 重试：在门下点「更新」{link(job)}"
 
 
 # ---------- 一轮 ----------
@@ -2724,7 +2774,7 @@ def run_once(cfg, deps=None, dry_run=False, only=None):
                         outs.append(give_up(j, cfg, deps, err))
                     except (Exception, SystemExit) as e2:  # noqa: BLE001
                         patch(cur["key"], phase="closed", closed_at=A.iso(now()), last_error=f"放弃时也出错：{e2}")
-                        outs.append(f"门下自动执行：卡住 {cur.get('title')}——{err}")
+                        outs.append(f"门下自动执行：卡住 {one_line(cur.get('title'))}——{err}")
                 else:
                     outs.append(f"门下自动执行：本轮出错（第 {ax(j)['errors']}/{cfg['retry_limit']} 次），下轮重试（{err}）")
                     break

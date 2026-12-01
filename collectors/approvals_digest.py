@@ -29,15 +29,16 @@ def refresh_link(job):
 
 def refresh_line(job, h):
     a = job.get("autoexec") or {}
-    title = job.get("title") or job["key"]
+    title = R.one_line(job.get("title") or job["key"])  # 换行会在 Telegram 汇报里伪造一行
     if h["to"] == "executing":
         return f"- 更新中：{title}"
     if h["to"] == "done":
         n = a.get("result_revision_no")
         ver = f"（第 {n} 版）" if n else ""
         return f"- 已更新：{title}{ver}{refresh_link(job)}"
-    why = (a.get("error") or h.get("reason") or "原因不明")[:200]
-    return f"- 没更新成：{title}——{why}"
+    # F2（menxia-service D-31）：Telegram 实际收到的是这份汇报——先擦路径/凭据再截 200 字（反过来会漏令牌前缀），行末给重试入口
+    why = R.clip(R.fail_text(a.get("error") or h.get("reason") or "原因不明"))
+    return f"- 没更新成：{title}——{why} 重试：在门下点「更新」{refresh_link(job)}"
 
 
 def line(job, h):
@@ -45,7 +46,7 @@ def line(job, h):
         return refresh_line(job, h)
     a = job.get("autoexec") or {}
     o = a.get("outcome") or {}
-    title = job.get("title") or job["key"]
+    title = R.one_line(job.get("title") or job["key"])
     if h["to"] == "executing":
         what = f"已接单 {job.get('task_id') or ''}".strip()
     elif h["to"] == "done":

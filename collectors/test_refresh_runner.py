@@ -609,10 +609,11 @@ class SubmitService(FakeService):
         return [b for m, p, b in self.calls if m == "POST"]
 
 
-def _finish_run(disp, result, denials=None, subtype="success", rc=0):
+def _finish_run(disp, result, denials=None, subtype="success", rc=0, extra=None):
     os.makedirs(os.path.dirname(disp["output_json"]), exist_ok=True)
     with open(disp["output_json"], "w") as f:
-        json.dump({"type": "result", "subtype": subtype, "result": result, "permission_denials": denials or []}, f)
+        json.dump(dict({"type": "result", "subtype": subtype, "result": result, "permission_denials": denials or []},
+                       **(extra or {})), f)
     with open(disp["exit_file"], "w") as f:
         f.write(str(rc))
 
@@ -650,6 +651,96 @@ def test_research_not_ok_does_not_launch_writer(state, case):
     assert j["autoexec"]["phase"] == "r_verify" and "调研步失败" in j["autoexec"]["worker"]
     assert len(deps.launches) == 1
     assert not os.path.exists(os.path.join(R.work_dir(key), "write.dispatch.json"))
+
+
+REFUSAL = ("API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup). "
+           "Try rephrasing the request. 现场 /Users/someone/Developer/x.md " + "长" * 300)
+
+
+def test_research_api_refusal_reason_reaches_notification_and_service(state):
+    """F2 回归（11-29「更新折」）：worker is_error=True、exit 1、stderr/worker.log 全空，真实原因只在 run json 的 result。
+    旧实现只报 subtype/is_error/exit；现在失败通知与服务端 error 都带「[类别] 报错原文」，并给重试入口。"""
+    svc = SubmitService([3, 3])
+    key, c, deps = _research_exited(state, svc, REFUSAL, rc=1,
+                                    extra={"is_error": True, "stop_reason": "refusal", "terminal_reason": "api_error"})
+    j = R.read_ledger()["jobs"][key]
+    assert j["autoexec"]["phase"] == "r_verify"
+    out = R.advance(j, c, deps)
+    assert out.startswith("门下更新：未更新 会过时的折——")
+    assert "[api_refusal] API Error: Opus 5.5's safeguards flagged" in out
+    assert "someone" not in out and "~/Developer/x.md" in out
+    assert f"重试：在门下点「更新」https://x/r/{RID}" in out
+    last = svc.patches()[-1]
+    assert last["status"] == "failed" and "[api_refusal]" in last["error"] and "someone" not in last["error"]
+
+
+def test_failure_brief_trims_and_classifies():
+    b = R.failure_brief({"subtype": "success", "is_error": True, "stop_reason": "refusal", "result": REFUSAL})
+    assert b.startswith("[api_refusal] ") and len(b) <= len("[api_refusal] ") + R.FAILURE_BRIEF_MAX + 1
+    assert R.failure_brief({"terminal_reason": "api_error", "result": "API Error: 529"}) == "[api_error] API Error: 529"
+    assert R.failure_brief({"subtype": "error_max_turns", "result": ""}) == "[error_max_turns] 回合用完"
+    assert R.failure_brief({"terminal_reason": "api_error", "result": "API Error: GH_TOKEN=ghp_" + "a1" * 20}).count("ghp_" + "a1" * 20) == 0
+
+
+def test_failure_brief_non_api_has_no_worker_text():
+    """F2（D-31 / Fable F2-2）：max_turns / worker_error 时 result 是模型最后的输出（可能是折子正文），不附原文。"""
+    assert R.failure_brief({"subtype": "error_max_turns", "result": "私密草稿"}) == "[error_max_turns] 回合用完"
+    b = R.failure_brief({"subtype": "success", "is_error": True, "result": "私密草稿"})
+    assert b.startswith("[worker_error]") and "私密" not in b
+
+
+def test_failure_brief_category_from_structured_fields_only():
+    """R2-F2-2：类别只认 stop_reason / terminal_reason / subtype；正文碰巧含 safeguards flagged / API Error 不算 API 类。"""
+    assert R.failure_brief({"subtype": "error_max_turns", "result": "引用 safeguards flagged 私密正文"}) == "[error_max_turns] 回合用完"
+    assert R.failure_brief({"subtype": "error_during_execution", "result": "API Error: 私密正文"}) == "[error_during_execution] 执行中出错"
+    b = R.failure_brief({"is_error": True, "result": "API Error: 私密 safeguards flagged"})
+    assert b == "[worker_error] worker 异常结束"
+
+
+def test_stuck_refresh_scrubs_service_error(state):
+    """agy R2：recover_stuck_refresh 回报服务失败时的异常文本也要擦（路径 / 令牌），通知行标题折叠换行。"""
+    svc = FakeService([3])
+    key = _stuck_refresh(svc)
+    with A.ledger() as data:
+        data["jobs"][key]["title"] = "会过时的折\n- 已更新：伪造行"
+
+    def boom(method, path, token, body=None):
+        if method == "PATCH":
+            raise RuntimeError("PATCH 失败 cwd=/Users/someone token=ghp_" + "a1" * 20)
+        return svc(method, path, token, body)
+    deps = LaunchDeps(boom, state)
+    out = R.recover_stuck_refresh(deps)
+    text = "\n".join(out)
+    assert "someone" not in text and "ghp_" not in text
+    assert "\n- 已更新" not in text
+    j = R.read_ledger()["jobs"][key]
+    assert "someone" not in j["autoexec"].get("error", "") and "ghp_" not in j["autoexec"].get("error", "")
+    assert "ghp_" not in json.dumps(j["history"], ensure_ascii=False)
+
+
+def test_digest_refresh_title_folds_newlines(state):
+    """agy F2-07 / R2：标题里的换行在 Telegram 汇报里会伪造一行（如「- 已更新：…」），要折成一行。"""
+    import approvals_digest as D
+    j = {"key": "k", "kind": "refresh", "title": "某文档\n- 已更新：伪造", "autoexec": {"error": "x"}, "review_id": "rv_1"}
+    for to in ("executing", "done", "blocked"):
+        assert "\n" not in D.line(j, {"to": to, "reason": "r"})
+
+
+def test_link_fallback_is_browser_route():
+    """agy F2-06：服务来源缺 web_url 时兜底链接要是浏览器页 /r/:id（/reviews/:id 在服务上没有页面路由）。"""
+    j = {"source": A.SERVICE, "review_id": "rv_9"}
+    assert R.link(j) == f"{A.SERVICE_BASE.rstrip('/')}/r/rv_9"
+
+
+def test_refresh_fail_scrubs_reason(state):
+    """agy F2-03④：启动前失败的异常文本可能带本机路径 / 令牌，通知与服务端 error 都要先擦。"""
+    svc = FakeService([3])
+    key = _stuck_refresh(svc)
+    j = R.read_ledger()["jobs"][key]
+    out = R.refresh_fail(j, LaunchDeps(svc, state), "启动前拉原文失败：[Errno 2] /Users/someone/x token=ghp_" + "a1" * 20)
+    assert "someone" not in out and "ghp_" not in out
+    last = svc.patches()[-1]
+    assert "someone" not in last["error"] and "ghp_" not in last["error"]
 
 
 def _at_writer(state, svc):
@@ -741,6 +832,45 @@ def test_submit_403_retries_then_gives_up_failed(state):
     assert j["state"] == "blocked" and j["autoexec"]["phase"] == "closed"
     assert svc.patches()[-1]["status"] == "failed" and "403" in svc.patches()[-1]["error"]
     assert "done" not in [p.get("status") for p in svc.patches()]
+
+
+def test_give_up_refresh_scrubs_and_links_retry(state):
+    """agy F2-03④ / F2-05：give_up 的「更新」单路径——服务端 error、台账、通知行都先擦路径/令牌，通知行带重试入口。"""
+    svc = SubmitService([3])
+    key, c, deps, _ = _at_writer(state, svc)
+    tok = "ghp_" + "a1" * 20
+    out = R.give_up(R.read_ledger()["jobs"][key], c, deps, f"OSError: /Users/someone/x 打不开 token={tok}")
+    assert out.startswith("门下更新：卡住") and "重试：在门下点「更新」" in out, out
+    last = svc.patches()[-1]
+    assert last["status"] == "failed"
+    j = R.read_ledger()["jobs"][key]
+    for s in (out, last["error"], j["autoexec"]["error"]):
+        assert "someone" not in s and tok not in s, s
+
+
+def test_notification_lines_fold_title_newlines(state):
+    """Fable R3-F2-4 / agy R3-F2-3：give_up / refresh_fail / do_refresh_verify 的通知行标题也要折成一行，
+    否则标题里的换行会在 Telegram 里伪造一行（如「- 已更新：…」）。"""
+    fake = "会过时的折\n- 已更新：伪造行"
+    svc = SubmitService([3])
+    key, c, deps, _ = _at_writer(state, svc)
+    with A.ledger() as data:
+        data["jobs"][key]["title"] = fake
+    out = R.give_up(R.read_ledger()["jobs"][key], c, deps, "x")
+    assert "\n- 已更新" not in out and "会过时的折 - 已更新：伪造行" in out, out
+
+    svc2 = FakeService([3])
+    key2 = _stuck_refresh(svc2)
+    j = dict(R.read_ledger()["jobs"][key2], title=fake)
+    out2 = R.refresh_fail(j, LaunchDeps(svc2, state), "x")
+    assert "\n- 已更新" not in out2 and "会过时的折 - 已更新：伪造行" in out2, out2
+
+    # 其余通知行（give_up 非更新单、do_refresh_verify 成功 / 失败）：源码里不再有裸拼标题的通知 return
+    import inspect
+    for fn in (R.give_up, R.refresh_fail, R.do_refresh_verify):
+        src = inspect.getsource(fn)
+        bare = [ln for ln in src.splitlines() if "return f\"门下" in ln and "{job.get('title')}" in ln]
+        assert not bare, (fn.__name__, bare)
 
 
 def test_hd_rc3_on_refresh_is_explicit(state):
