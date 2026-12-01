@@ -29,7 +29,7 @@ def refresh_link(job):
 
 def refresh_line(job, h):
     a = job.get("autoexec") or {}
-    title = job.get("title") or job["key"]
+    title = R.one_line(job.get("title") or job["key"])  # 换行会在 Telegram 汇报里伪造一行
     if h["to"] == "executing":
         return f"- 更新中：{title}"
     if h["to"] == "done":
@@ -46,7 +46,7 @@ def line(job, h):
         return refresh_line(job, h)
     a = job.get("autoexec") or {}
     o = a.get("outcome") or {}
-    title = job.get("title") or job["key"]
+    title = R.one_line(job.get("title") or job["key"])
     if h["to"] == "executing":
         what = f"已接单 {job.get('task_id') or ''}".strip()
     elif h["to"] == "done":

@@ -1753,6 +1753,11 @@ def fail_text(text):
     return scrub(text)[0]
 
 
+def one_line(text):
+    """标题等进通知 / 汇报行前折叠空白：换行会在 Telegram 列表里伪造一行（agy F2-07）。"""
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
 def clip(text, n=FAILURE_BRIEF_MAX):
     text = re.sub(r"\s+", " ", text).strip()
     return text[:n] + "…" if len(text) > n else text
@@ -1766,9 +1771,11 @@ def failure_brief(res):
     if not isinstance(res, dict) or not res:
         return ""
     text = str(res.get("result") or "")
-    if res.get("stop_reason") == "refusal" or "safeguards flagged" in text:
+    # R2-F2-2：类别只认结构化字段（stop_reason / terminal_reason / subtype），不看 result 子串——
+    # max_turns 时 result 是模型最后一段输出，碰巧含 safeguards flagged / API Error 也不能当 API 类附原文。
+    if res.get("stop_reason") == "refusal":
         cat = "api_refusal"
-    elif res.get("terminal_reason") == "api_error" or text.startswith("API Error"):
+    elif res.get("terminal_reason") == "api_error":
         cat = "api_error"
     elif res.get("subtype") and res.get("subtype") != "success":
         cat = re.sub(r"[^a-z0-9_]", "", str(res["subtype"]).lower())[:40] or "worker_error"
@@ -2651,11 +2658,11 @@ def recover_stuck_refresh(deps):
         try:
             refresh_patch(job, deps, status="failed", error=err)
         except Exception as e:  # noqa: BLE001 — 服务回报失败也要解开台账，免得永远卡住
-            err += f"（回报服务 failed 也失败：{str(e)[:100]}）"
+            err += f"（回报服务 failed 也失败：{clip(fail_text(e), 100)}）"  # agy R2：异常文本先擦后截
         if read_ledger()["jobs"][key]["state"] == "executing":
             A.transition(key, "blocked", reason=err, by="autoexec", event_id=f"stuck-refresh-{key}")
         patch(key, error=err, recovered_at=A.iso(now()))
-        out.append(f"门下更新：未更新 {job.get('title')}——{err} {link(job)}")
+        out.append(f"门下更新：未更新 {one_line(job.get('title'))}——{err} {link(job)}")
     return out
 
 

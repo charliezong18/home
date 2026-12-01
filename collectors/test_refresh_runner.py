@@ -689,6 +689,43 @@ def test_failure_brief_non_api_has_no_worker_text():
     assert b.startswith("[worker_error]") and "私密" not in b
 
 
+def test_failure_brief_category_from_structured_fields_only():
+    """R2-F2-2：类别只认 stop_reason / terminal_reason / subtype；正文碰巧含 safeguards flagged / API Error 不算 API 类。"""
+    assert R.failure_brief({"subtype": "error_max_turns", "result": "引用 safeguards flagged 私密正文"}) == "[error_max_turns] 回合用完"
+    assert R.failure_brief({"subtype": "error_during_execution", "result": "API Error: 私密正文"}) == "[error_during_execution] 执行中出错"
+    b = R.failure_brief({"is_error": True, "result": "API Error: 私密 safeguards flagged"})
+    assert b == "[worker_error] worker 异常结束"
+
+
+def test_stuck_refresh_scrubs_service_error(state):
+    """agy R2：recover_stuck_refresh 回报服务失败时的异常文本也要擦（路径 / 令牌），通知行标题折叠换行。"""
+    svc = FakeService([3])
+    key = _stuck_refresh(svc)
+    with A.ledger() as data:
+        data["jobs"][key]["title"] = "会过时的折\n- 已更新：伪造行"
+
+    def boom(method, path, token, body=None):
+        if method == "PATCH":
+            raise RuntimeError("PATCH 失败 cwd=/Users/someone token=ghp_" + "a1" * 20)
+        return svc(method, path, token, body)
+    deps = LaunchDeps(boom, state)
+    out = R.recover_stuck_refresh(deps)
+    text = "\n".join(out)
+    assert "someone" not in text and "ghp_" not in text
+    assert "\n- 已更新" not in text
+    j = R.read_ledger()["jobs"][key]
+    assert "someone" not in j["autoexec"].get("error", "") and "ghp_" not in j["autoexec"].get("error", "")
+    assert "ghp_" not in json.dumps(j["history"], ensure_ascii=False)
+
+
+def test_digest_refresh_title_folds_newlines(state):
+    """agy F2-07 / R2：标题里的换行在 Telegram 汇报里会伪造一行（如「- 已更新：…」），要折成一行。"""
+    import approvals_digest as D
+    j = {"key": "k", "kind": "refresh", "title": "某文档\n- 已更新：伪造", "autoexec": {"error": "x"}, "review_id": "rv_1"}
+    for to in ("executing", "done", "blocked"):
+        assert "\n" not in D.line(j, {"to": to, "reason": "r"})
+
+
 def test_link_fallback_is_browser_route():
     """agy F2-06：服务来源缺 web_url 时兜底链接要是浏览器页 /r/:id（/reviews/:id 在服务上没有页面路由）。"""
     j = {"source": A.SERVICE, "review_id": "rv_9"}
