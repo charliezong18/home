@@ -6,7 +6,7 @@
 # 只用 @menxia.test 测试账号；令牌只放进环境变量 / 600 临时文件，不回显。
 set -euo pipefail
 
-BASE="${MENXIA_STAGING_BASE:-https://menxia-service-staging.menxia-service.workers.dev}"
+BASE="${MENXIA_STAGING_BASE:-https://staging.menxia.cc}"
 ADMIN="${MENXIA_STAGING_ADMIN:-e2e-admin@menxia.test}"   # staging 的 ADMIN_EMAIL（mxa_ 只签给实例管理员）
 LIMIT="${LIMIT:-30}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
