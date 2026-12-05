@@ -1593,6 +1593,20 @@ def selftest_line(st):
     return f"门下自动执行：沙箱自检 FAIL（{', '.join(bad) or st.get('detail')}），今天不派工"
 
 
+def selftest_fail_notice(st):
+    """FAIL 通知按「当天 + 同一结果」只发一次（2026-12-05 凌晨每轮都发一遍，刷屏）：
+    发过就在 selftest.json 记 notified_line / notified_at，之后同一条返回 ""。新的一天或重跑出新结果会重新发。"""
+    line = selftest_line(st)
+    if st.get("notified_line") == line:
+        return ""
+    st["notified_line"], st["notified_at"] = line, A.iso(now())
+    path = os.path.join(A.STATE_DIR, "selftest.json")
+    cur = load_json(path)
+    if cur and cur.get("date") == st.get("date") and cur.get("at") == st.get("at"):
+        save_json(path, dict(cur, notified_line=line, notified_at=st["notified_at"]))
+    return line
+
+
 def worker_brief(job, scope, cfg, wt):
     num = lambda xs: "\n".join(f"{i + 1}. {x}" for i, x in enumerate(xs)) or "（无）"
     steps = [f"[{e['kind']}] {e['step']}" for e in scope["executable_steps"]]
@@ -2746,8 +2760,9 @@ def run_once(cfg, deps=None, dry_run=False, only=None):
             jobs = read_ledger()["jobs"]
             cur = active_job(jobs)
             if not cur and not cfg["_selftest_ok"]:  # 自检 FAIL：当天不开新单（在办单的收尾照走，派工在 do_dispatch 里挡）
-                if rnd == 0:
-                    return selftest_line(st)
+                if rnd == 0:  # FAIL 行当天同一结果只发一次；--only 的未接原因（事件回执，只进日志）照给
+                    lines = [selftest_fail_notice(st)] + ([unstarted_reason(only, cfg, st)] if only is not None else [])
+                    return "\n".join(x for x in lines if x)
                 break
             if not cur:
                 if rnd > 0 and os.path.exists(pause_file()):
@@ -2763,7 +2778,7 @@ def run_once(cfg, deps=None, dry_run=False, only=None):
             try:
                 out = advance(cur, cfg, deps)
                 if not cfg["_selftest_ok"]:
-                    out = "\n".join(x for x in (out, selftest_line(st)) if x)
+                    out = "\n".join(x for x in (out, selftest_fail_notice(st)) if x)
                 if out:
                     outs.append(out)
             except (Exception, SystemExit) as e:  # noqa: BLE001 — 计错；满 retry_limit 放弃本单，不堵后续
