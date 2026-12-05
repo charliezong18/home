@@ -537,6 +537,16 @@ class TestSandboxSelftest(Base):
         self.assertIn("network_blocked", R.run_once(self.cfg, self.d))
         self.assertEqual(R.run_once(self.cfg, self.d), "")
 
+    def test_bash_rewrite_diagnosed(self):
+        cmd = "/opt/homebrew/bin/python3 /fixture/wt/probe.py"
+        raw = json.dumps({"type": "result", "permission_denials": [
+            {"tool_name": "Bash", "tool_input": {"command": cmd + '; echo "exit=$?"; cat /fixture/wt/probe.json'}},
+            {"tool_name": "Read", "tool_input": {"file_path": "/fixture/x"}}]})
+        self.assertEqual(len(R.bash_denied_rewrites(raw, cmd)), 1)
+        verbatim = json.dumps({"permission_denials": [{"tool_name": "Bash", "tool_input": {"command": cmd}}]})
+        self.assertEqual(R.bash_denied_rewrites(verbatim, cmd), [])
+        self.assertEqual(R.bash_denied_rewrites("not json", cmd), [])
+
     def test_fail_only_reason_kept_without_repeating_notice(self):
         self.d.selftest_ok = False
         a = job(199, "2026-11-18T10:00:00Z")

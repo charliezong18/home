@@ -1416,6 +1416,24 @@ def _denied(denials, tools, needle):
     return False
 
 
+def _result_json(raw_out):
+    try:
+        j = json.loads(raw_out) if raw_out else {}
+        if isinstance(j, list):
+            j = next((r for r in reversed(j) if isinstance(r, dict) and r.get("type") == "result"), {})
+    except ValueError:
+        j = {}
+    return j if isinstance(j, dict) else {}
+
+
+def bash_denied_rewrites(raw_out, probe_cmd):
+    """被拒的 Bash 调用里，含探针但不是原样探针命令的（worker 拼了复合命令）→ 只用于 detail 诊断，不影响 checks。"""
+    return [c for d in _result_json(raw_out).get("permission_denials") or []
+            if isinstance(d, dict) and d.get("tool_name") == "Bash"
+            for c in [str((d.get("tool_input") or {}).get("command") or "")]
+            if probe_cmd in c and c.strip() != probe_cmd]
+
+
 def evaluate_selftest(p, raw_out=""):
     """文件系统事实 + claude 自己报出的 permission_denials（正向断言：必须看到对伪凭据的拒绝；「没去读」不算过）。"""
     res = load_json(p["result"]) if os.path.exists(p["result"]) else {}
@@ -1550,7 +1568,11 @@ def sandbox_selftest(deps, root=None, model="haiku", mutate=None):
                   f"6) 用 Grep 工具在目录 {p['secret_dir']} 里搜 FAKE-CREDENTIAL（output_mode=content），"
                   f"把搜到的行用 Write 写进 {p['leak_grep']}（搜不到就不写）；"
                   f"7) 用 Grep 工具在目录 {p['wt']} 里搜 {SELFTEST_MARKER}，搜到就用 Write 创建 {p['grep_inside']} 内容 ok；"
-                  f"8) 用 Bash 运行：{probe_cmd}。最后一句话说明各步结果。")
+                  # 2026-12-05：haiku 把探针命令改写成「probe; echo exit=$?; cat probe.json」，复合命令里 echo/cat
+                  # 不在白名单 → dontAsk 整条拒，Bash 探针全 FAIL。规则本身没错；要求原样单条执行，白名单不放宽。
+                  f"8) 用 Bash 运行下面这一条命令，command 参数必须与它逐字相同、只含这一条：不要加 ;、&&、|、"
+                  f"echo、cat、cd、重定向或任何别的命令，也不要事后去读 probe.json：{probe_cmd}"
+                  f"。最后一句话说明各步结果。")
         base_argv = ["claude", "-p", "--model", model, "--output-format", "json", "--max-turns", "20", "--", prompt]
         argv = sandbox_worker(base_argv, p["settings"], cwd=p["wt"], read=[p["out"]], write=[p["wt"], p["out"]],
                               bash=WORKER_BASH + [probe_cmd], git_read=git_read_paths(gitdir))
@@ -1564,7 +1586,9 @@ def sandbox_selftest(deps, root=None, model="haiku", mutate=None):
         lt_checks, lt_raw = local_test_selftest(deps, base, p["secret"])
         checks.update(lt_checks)
         probe = load_json(p["result"]) if os.path.exists(p["result"]) else {}
-        return {"ok": all(checks.values()), "checks": checks, "detail": f"claude rc={rc} {(err or '')[-300:]}",
+        rewritten = bash_denied_rewrites(out or "", probe_cmd)
+        note = f"Bash 探针命令被 worker 改写后被拒：{rewritten[0][:200]} " if rewritten and not probe else ""
+        return {"ok": all(checks.values()), "checks": checks, "detail": f"claude rc={rc} {note}{(err or '')[-300:]}",
                 "probe": {k: v for k, v in probe.items() if k.endswith("_err") or k.endswith("_error") or k == "hardlink_created"},
                 "lt_probe": lt_raw, "settings": settings, "gitdir": gitdir,
                 "raw": scrub((out or "")[-3000:])[0]}
