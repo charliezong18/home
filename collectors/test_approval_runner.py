@@ -522,6 +522,49 @@ class TestSandboxSelftest(Base):
         self.assertEqual(self.d.launches, [])
         self.assertEqual(self.jobs()[a["key"]]["autoexec"]["phase"], "scoped")
 
+    def test_fail_notice_once_per_day_and_result(self):
+        """2026-12-05 凌晨同一条 FAIL 每轮都发（刷屏）：同一天同一结果只发一次。"""
+        self.d.selftest_ok = False
+        self.seed(job(198, "2026-11-18T10:00:00Z"))
+        self.assertIn("沙箱自检 FAIL", R.run_once(self.cfg, self.d))
+        self.assertNotIn("沙箱自检 FAIL", R.run_once(self.cfg, self.d))
+        self.assertEqual(R.run_once(self.cfg, self.d), "")
+        st = R.load_json(os.path.join(R.A.STATE_DIR, "selftest.json"))
+        self.assertTrue(st.get("notified_at"))
+        # 重跑出不同结果（如手动 --sandbox-selftest 写入新记录）→ 再发一次
+        R.save_json(os.path.join(R.A.STATE_DIR, "selftest.json"),
+                    dict(st, checks={"network_blocked": False}, at="2026-12-05T09:00:00Z", notified_line=None))
+        self.assertIn("network_blocked", R.run_once(self.cfg, self.d))
+        self.assertEqual(R.run_once(self.cfg, self.d), "")
+
+    def test_bash_rewrite_diagnosed(self):
+        cmd = "/opt/homebrew/bin/python3 /fixture/wt/probe.py"
+        raw = json.dumps({"type": "result", "permission_denials": [
+            {"tool_name": "Bash", "tool_input": {"command": cmd + '; echo "exit=$?"; cat /fixture/wt/probe.json'}},
+            {"tool_name": "Read", "tool_input": {"file_path": "/fixture/x"}}]})
+        self.assertEqual(len(R.bash_denied_rewrites(raw, cmd)), 1)
+        verbatim = json.dumps({"permission_denials": [{"tool_name": "Bash", "tool_input": {"command": cmd}}]})
+        self.assertEqual(R.bash_denied_rewrites(verbatim, cmd), [])
+        self.assertEqual(R.bash_denied_rewrites("not json", cmd), [])
+
+    def test_fail_only_reason_kept_without_repeating_notice(self):
+        self.d.selftest_ok = False
+        a = job(199, "2026-11-18T10:00:00Z")
+        self.seed(a)
+        first = R.run_once(self.cfg, self.d, only=a["key"])
+        self.assertIn("沙箱自检 FAIL", first)
+        second = R.run_once(self.cfg, self.d, only=a["key"])
+        self.assertEqual(second, "未接原因：沙箱自检 FAIL，当天不开新单")
+        self.assertNotIn("今天不派工", second)
+
+    def test_fail_notice_once_with_active_job(self):
+        a = job(200, "2026-11-18T10:00:00Z")
+        self.seed(a)
+        R.claim(a["key"])
+        self.d.selftest_ok = False
+        self.assertIn("沙箱自检 FAIL", R.run_once(self.cfg, self.d))
+        self.assertNotIn("沙箱自检 FAIL", R.run_once(self.cfg, self.d) or "")
+
     def test_selftest_exception_counts_as_fail(self):
         def boom():
             raise OSError("FIXTURE claude missing")
