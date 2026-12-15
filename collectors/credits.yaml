@@ -1,0 +1,60 @@
+# 额度卡与「本月回本」配置（collectors/usage_credits.py 读取；没装 PyYAML 也能读，只支持本文件这种
+# 「key: 标量」+ 缩进嵌套 + 「- 列表项」的简单写法，不支持行内 {} / []）。
+# 这里只放数字和路径，不放任何 key / 令牌。
+
+# Claude 订阅月费（美元）
+monthly_fee_usd: 200
+
+# cache 写入按 input 单价的倍数；没单列 cache_read 价的模型，cache 读取按 input 单价的倍数
+cache_write_multiplier: 1.25
+cache_read_multiplier: 0.1
+
+# API 单价：美元 / 百万 token。键是去掉 claude- 前缀后的模型名前缀（opus-5-5 匹配 opus-5-5 / opus-5-5-20xxxxxx）
+prices:
+  fable-5-2:
+    input: 8
+    output: 40
+    cache_read: 0.20
+  fable-5-1:
+    input: 10
+    output: 50
+  fable-5:
+    input: 10
+    output: 50
+  opus-5-5:
+    input: 4
+    output: 20
+    cache_read: 0.20
+  opus-5:
+    input: 5
+    output: 25
+  opus-4-8:
+    input: 5
+    output: 25
+  opus-4-7:
+    input: 5
+    output: 25
+  opus-4-6:
+    input: 5
+    output: 25
+  sonnet-5-5:
+    input: 2
+    output: 10
+    cache_read: 0.10
+  sonnet-5:
+    input: 2
+    output: 10
+  sonnet-4-6:
+    input: 3
+    output: 15
+  haiku-5-5:
+    input: 0.10
+    output: 0.50
+  haiku-4-5:
+    input: 1
+    output: 5
+
+# DeepSeek key：先看环境变量 DEEPSEEK_API_KEY，再按下面的 OpenClaw 配置文件顺序找（只列路径）
+deepseek_key_paths:
+  - ~/.openclaw/openclaw.json
+  - ~/.openclaw/config.json

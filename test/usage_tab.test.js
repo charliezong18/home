@@ -82,11 +82,56 @@ test('?tab=usage 深链直接进用量 tab', () => {
   assert.strictEqual(app.get('document.body.dataset.tab'), 'usage');
 });
 
-test('?demo=1 夹具：30 天、Top 10、额度待标定', () => {
+const credit = (id, kind, extra = {}) => ({ id, label: `${id} 标签`, kind, used_pct: null, resets_at: null, balance: null, currency: null,
+  status: 'ok', note: null, as_of: '2026-12-15T09:30:00-08:00', ...extra });
+const usage2 = (extra = {}) => ({
+  ...usage(new Date().toISOString(), [day('2026-12-15')]),
+  schema: 2,
+  credits: [credit('claude', 'weekly_pct', { used_pct: 43.2, resets_at: '2026-12-17T17:00:00-08:00' }),
+    credit('codex', 'weekly_pct', { status: 'unavailable', note: '没找到凭据：Codex auth 文件' }),
+    credit('deepseek', 'balance', { balance: 110.5, currency: 'CNY' })],
+  payoff: { month: '2026-12', fee_usd: 200, api_equiv_usd: 366, ratio: 1.83, status: 'ok', note: null, as_of: null },
+  ...extra,
+});
+
+test('schema 2：额度卡三行，读不到的行变灰写原因，本月回本一行', () => {
+  const app = load();
+  app.get('renderUsage')(usage2());
+  const t = text(app.$('u-today'));
+  assert.match(t, /claude 标签43%（重置 12-17 17:00）/);
+  assert.match(t, /deepseek 标签余额 ¥110\.50/);
+  assert.match(t, /codex 标签读不到：没找到凭据：Codex auth 文件/);
+  assert.match(t, /本月回本 2026-12：API 等价 \$366 \/ 月费 \$200 = 1\.8×/);
+  assert.doesNotMatch(t, /额度待标定/);
+  const rows = walk(app.$('u-today')).filter((e) => /\bu-credit\b/.test(e.className || ''));
+  assert.strictEqual(rows.length, 3);
+  assert.deepStrictEqual(rows.map((e) => /\bmuted\b/.test(e.className)), [false, true, false]);
+});
+
+test('schema 2：payoff 读不到时变灰写原因', () => {
+  const app = load();
+  app.get('renderUsage')(usage2({ payoff: { month: '2026-12', fee_usd: null, api_equiv_usd: null, ratio: null, status: 'error', note: 'KeyError', as_of: null } }));
+  assert.match(text(app.$('u-today')), /本月回本：读不到（KeyError）/);
+});
+
+test('schema 2：额度卡里的字符串只当文本', () => {
+  const app = load();
+  const evil = '<img src=x onerror=alert(1)>';
+  app.get('renderUsage')(usage2({ credits: [credit('codex', 'weekly_pct', { label: evil, status: 'error', note: evil })] }));
+  const tags = walk(app.$('u-today')).map((e) => e.tagName).filter(Boolean);
+  assert.ok(!tags.includes('IMG'));
+  assert.match(text(app.$('u-today')), /<img src=x/);
+});
+
+test('?demo=1 夹具：30 天、Top 10、schema 2 额度卡与回本', () => {
   const app = load({ search: '?demo=1&tab=usage' });
   const u = app.get('demoUsage')();
   assert.strictEqual(u.days.length, 30);
+  assert.strictEqual(u.schema, 2);
+  assert.strictEqual(u.credits.length, 3);
   assert.strictEqual(app.$('u-top').children.length, 10);
   assert.strictEqual(app.$('u-bars').children.length, 7);
-  assert.match(text(app.$('u-today')), /额度待标定/);
+  const t = text(app.$('u-today'));
+  assert.match(t, /读不到：没找到凭据/);
+  assert.match(t, /本月回本/);
 });

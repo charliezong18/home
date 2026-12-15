@@ -310,7 +310,19 @@ Phase 2（Backlog / 倒数日 / 日历 / 账单快递，账单不存金额）同
   telegram/desktop 长会话按当天 assistant 消息数占比摊总成本（近似）。`python3 collectors/usage_data.py --day 2026-11-23`
 - `collectors/collect_usage.py`（P2）：rows → `usage.json`（30 天滚动，新的在前；schema 同设计稿 §3.2，另有 `failures.ids`、`waste[].ids`）。
   规则：R-CRON-IDLE（巡检回 [SILENT]）、R-RESUME-HEAVY（单任务新写缓存 ≥200k 且回合 ≤10）、R-MAXTURNS、R-DENY；R-REFETCH（同任务同 URL 抓取 ≥2 次）、R-REREAD（同任务同文件整读 ≥3 次，带 offset/limit 的分段读不算）。后两条由 `usage_transcripts.py` 按 runs/*.json 的 session_id 到 `~/.claude/projects/*/<session_id>.jsonl` 里只读 tool_use 的工具名与 url/file_path 计数（不读正文、不输出 url/path；找不到 transcript 就跳过），count = 多余的重复次数，无 cost_usd。宽屏（≥900px）用量区分两列：左今日卡 + 7 天柱，右模型 / Top10 / 浪费 / 失败。
-  `quota` 恒为 `source: "none"`（页面显示「额度待标定」）。`--dry-run [--day D]` 只打印。
+  `--dry-run [--day D]` 只打印（会真实调用下面三家额度接口）。读数据起点取「30 天前」与「本月 1 日」里更早的那个。
+- schema 2（`collectors/usage_credits.py` + `collectors/credits.yaml`）：
+  - `credits`：三行，每项 `id`（claude / codex / deepseek）、`label`、`kind`（`weekly_pct` | `balance`）、`used_pct`、`resets_at`、`balance`、`currency`（USD | CNY）、`status`（ok | unavailable | error）、`note`、`as_of`。
+    三家各自 try，失败只影响那一行；`note` 只写异常类型 / HTTP 状态码 / 找过的位置，并再抹一遍令牌串。
+    Claude：Anthropic oauth usage 接口的 `seven_day`（utilization、resets_at），凭据先读 Claude Code credentials 文件，没有再运行时读钥匙串；
+    Codex：chatgpt.com `backend-api/wham/usage`，Codex CLI auth 文件，取 `rate_limit` 下 ≥6 天的窗口；
+    DeepSeek：`user/balance` 的 `balance_infos`，key 先看 `DEEPSEEK_API_KEY`，再按 credits.yaml 的 `deepseek_key_paths` 找。全部只读，不刷新、不写回凭据。
+  - `payoff`：`month`（YYYY-MM）、`fee_usd`、`api_equiv_usd`、`ratio`、`status`、`note`、`as_of`。API 等价 = worker 非 api 计费 run 的 cost_usd
+    + Hermes 里 Claude 模型行的 cost_usd + Claude Code 本地会话 token × 单价（排除 worker 的 session_id，流式重复行只算一次；cache 写入 = input × 1.25，没单列价的 cache 读 = input × 0.1）。
+    月费与单价在 `credits.yaml`（没装 PyYAML 也能读）。
+  - 旧 `quota` 保留：从 claude 那行推出（`source: "oauth"` / `"none"`），`five_hour_pct` 恒为 null。
+  - 页面：schema 2 今日卡显示额度卡（读不到的行变灰写原因）和「本月回本」一行；schema 1 数据仍显示旧的「周额度 / 额度待标定」一行。
+  - 注意：`as_of` 每轮都变，`build_home.py` 只去掉 `generated` 比较，所以 usage.json 可能每轮都提交一次。
 - 接入：`run_all.sh` / `service/dibao_sched.py` 多一个源 `usage` → 存 `snapshot-usage.json`；`build_home.py` 把它写成 home-data 的 `usage.json`
   一起提交（去掉 `generated` 后不变就不算内容变）；`usage.json merge=ours`。
 - 页面：「用量」tab，`?tab=usage` 深链，`?demo=1` 夹具；usage.json 单独读，404 时只在该 tab 提示。数据超过 2 小时变灰 ⚠。
