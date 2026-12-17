@@ -54,7 +54,10 @@ prices:
     input: 1
     output: 5
 
-# DeepSeek key：先看环境变量 DEEPSEEK_API_KEY，再按下面的 OpenClaw 配置文件顺序找（只列路径）
+# DeepSeek key：先看环境变量 DEEPSEEK_API_KEY，再按下面的顺序找（只列路径）。
+# OpenClaw 已停用，它的配置文件不在了；现在 key 在投研 / 交易脚本的 credentials.env（DEEPSEEK_API_KEY=…）
+# 和 claude-code-router 配置（Providers 里 name=deepseek 的 api_key）。.env 结尾按 KEY=VALUE 读，其余按 JSON 读。
 deepseek_key_paths:
-  - ~/.openclaw/openclaw.json
-  - ~/.openclaw/config.json
+  - ~/.config/investor-feeds/credentials.env
+  - ~/.config/alpaca-trading/credentials.env
+  - ~/.claude-code-router/config.json
