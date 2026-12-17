@@ -317,7 +317,7 @@ Phase 2（Backlog / 倒数日 / 日历 / 账单快递，账单不存金额）同
     Claude：Anthropic oauth usage 接口的 `seven_day`（utilization、resets_at），凭据先读 Claude Code credentials 文件，没有再运行时读钥匙串。
     钥匙串必须带 `-a <登录用户>`：同一 service 下还有一条已停用第三方 app 留下的僵死条目，不带 -a 会读到它 → 401（与 SwiftBar 菜单栏插件一致）；`expiresAt` 已过的令牌直接 unavailable，不刷新；
     Codex：chatgpt.com `backend-api/wham/usage`，Codex CLI auth 文件，只取 6–8 天的周窗口；free 套餐只有 30 天窗口，此时 unavailable，`note` 写明窗口长度；
-    DeepSeek：`user/balance` 的 `balance_infos`，key 先看 `DEEPSEEK_API_KEY`，再按 credits.yaml 的 `deepseek_key_paths` 找（`.env` 文件按 KEY=VALUE 读，JSON 配置找 deepseek 段或 `name: deepseek` 的 provider）。全部只读，不刷新、不写回凭据。
+    DeepSeek：`user/balance` 的 `balance_infos`，key 先看 `DEEPSEEK_API_KEY`，再按 credits.yaml 的 `deepseek_key_paths` 找（`.env` 文件按 KEY=VALUE 读，同名取最后一行；JSON 配置只认名字恰好是 `deepseek` 的段或 provider，`$VAR` 引用不算 key，写了 base url 的必须指向 `api.deepseek.com`，别家托管 DeepSeek 模型的 key 不会发给官方接口）。全部只读，不刷新、不写回凭据。
   - `payoff`：`month`（YYYY-MM）、`fee_usd`、`api_equiv_usd`、`ratio`、`status`、`note`、`as_of`。API 等价 = worker 非 api 计费 run 的 cost_usd
     + Hermes 里 Claude 模型行的 cost_usd + Claude Code 本地会话 token × 单价（排除 worker 的 session_id，流式重复行只算一次；cache 写入 = input × 1.25，没单列价的 cache 读 = input × 0.1）。
     月费与单价在 `credits.yaml`（没装 PyYAML 也能读）。

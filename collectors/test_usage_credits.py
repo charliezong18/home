@@ -135,8 +135,21 @@ class ClaudeTest(Base):
         self.assertEqual(seen[0][seen[0].index("-a") + 1], "test-user")
         self.assertEqual(seen[0][seen[0].index("-s") + 1], uc.CLAUDE_KEYCHAIN_SERVICE)
 
-    def test_default_keychain_account_is_login_user(self):
-        self.assertTrue(isinstance(uc.CLAUDE_KEYCHAIN_ACCOUNT, str) and uc.CLAUDE_KEYCHAIN_ACCOUNT)
+    def test_default_keychain_account_is_pwd_login_name(self):
+        # 用 pwd 取登录名，不看 USER / LOGNAME（launchd 环境里可能被改）；可用环境变量显式覆盖
+        import pwd
+        want = pwd.getpwuid(os.getuid()).pw_name
+        self.assertEqual(uc.keychain_account(env={"USER": "someone-else", "LOGNAME": "someone-else"}), want)
+        self.assertEqual(uc.keychain_account(env={"USAGE_CLAUDE_KEYCHAIN_ACCOUNT": "test-user"}), "test-user")
+
+    def test_expires_at_units_and_types(self):
+        o = lambda v: {"accessToken": FAKE_TOKEN, "expiresAt": v}
+        self.assertFalse(uc._expired({"accessToken": FAKE_TOKEN}, NOW))           # 没有字段 → 不算过期
+        self.assertFalse(uc._expired(o("2026-12-15T10:00:00Z"), NOW))             # 字符串 → 不判断
+        self.assertTrue(uc._expired(o(int(NOW.timestamp()) - 60), NOW))           # 秒
+        self.assertFalse(uc._expired(o(int(NOW.timestamp()) + 3600), NOW))         # 秒，未过期（不能当毫秒判成 1970）
+        self.assertTrue(uc._expired(o(self._ms(-1)), NOW))                        # 毫秒
+        self.assertFalse(uc._expired(o(self._ms(1)), NOW))
 
     def _ms(self, delta_hours):
         return int((NOW.timestamp() + delta_hours * 3600) * 1000)
@@ -190,6 +203,12 @@ class CodexTest(Base):
         self.assertIsNone(r["used_pct"])
         self.assertIsNone(r["resets_at"])
         self.assertIn("30 天", r["note"])
+
+    def test_weekly_window_without_percent_note_is_not_contradictory(self):
+        resp = {"rate_limit": {"secondary_window": {"used_percent": None, "limit_window_seconds": 604800}}}
+        r = uc.codex_row(NOW, Fetch({uc.CODEX_URL: resp}), auth_path=self.codex_auth())
+        self.assertEqual(r["status"], "unavailable")
+        self.assertNotIn("没有周窗口", r["note"])
 
     def test_picks_weekly_even_when_monthly_present(self):
         resp = {"rate_limit": {"primary_window": {"used_percent": 3, "limit_window_seconds": 2592000, "reset_at": 1800066567},
@@ -245,6 +264,44 @@ class DeepSeekTest(Base):
         f = Fetch({uc.DEEPSEEK_URL: self.RESP})
         r = uc.deepseek_row(NOW, {"deepseek_key_paths": [p]}, f, env={})
         self.assertEqual(r["status"], "ok")
+        self.assertEqual(f.calls[0][1]["Authorization"], f"Bearer {FAKE_KEY}")
+
+    def test_router_provider_name_must_be_exactly_deepseek(self):
+        # siliconflow-deepseek 之类是别家托管的 DeepSeek 模型，它的 key 不能发给 api.deepseek.com
+        p = self.write("ccr.json", {"Providers": [{"name": "siliconflow-deepseek", "api_key": "wrong-placeholder"},
+                                                  {"name": "DeepSeek", "api_key": FAKE_KEY}]})
+        f = Fetch({uc.DEEPSEEK_URL: self.RESP})
+        uc.deepseek_row(NOW, {"deepseek_key_paths": [p]}, f, env={})
+        self.assertEqual(f.calls[0][1]["Authorization"], f"Bearer {FAKE_KEY}")
+
+    def test_router_provider_with_other_host_skipped(self):
+        p = self.write("ccr.json", {"Providers": [{"name": "deepseek", "api_base_url": "https://proxy.example.com/v1",
+                                                   "api_key": "wrong-placeholder"}]})
+        f = Fetch({})
+        r = uc.deepseek_row(NOW, {"deepseek_key_paths": [p]}, f, env={})
+        self.assertEqual(r["status"], "unavailable")
+        self.assertEqual(f.calls, [])
+
+    def test_section_key_must_be_exactly_deepseek(self):
+        p = self.write("cfg.json", {"providers": {"openrouter-deepseek": {"apiKey": "wrong-placeholder"},
+                                                  "deepseek": {"apiKey": FAKE_KEY}}})
+        f = Fetch({uc.DEEPSEEK_URL: self.RESP})
+        uc.deepseek_row(NOW, {"deepseek_key_paths": [p]}, f, env={})
+        self.assertEqual(f.calls[0][1]["Authorization"], f"Bearer {FAKE_KEY}")
+
+    def test_env_var_reference_is_not_a_key(self):
+        p = self.write("ccr.json", {"Providers": [{"name": "deepseek", "api_key": "$DEEPSEEK_API_KEY"}]})
+        q = self.write("x/credentials.env", "DEEPSEEK_API_KEY=${OTHER}\n")
+        f = Fetch({})
+        r = uc.deepseek_row(NOW, {"deepseek_key_paths": [p, q]}, f, env={})
+        self.assertEqual(r["status"], "unavailable")
+        self.assertEqual(f.calls, [])
+
+    def test_env_file_inline_comment_and_last_wins(self):
+        p = self.write("y/credentials.env",
+                       f"DEEPSEEK_API_KEY=placeholder-old\nDEEPSEEK_API_KEY={FAKE_KEY}  # 现在用的\n")
+        f = Fetch({uc.DEEPSEEK_URL: self.RESP})
+        uc.deepseek_row(NOW, {"deepseek_key_paths": [p]}, f, env={})
         self.assertEqual(f.calls[0][1]["Authorization"], f"Bearer {FAKE_KEY}")
 
     def test_configured_paths_are_current_locations(self):

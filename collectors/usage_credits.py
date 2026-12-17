@@ -12,7 +12,8 @@ credits：三家各自 try，失败只影响那一行；每行带 status（ok / 
   只认 limit_window_seconds 在 6–8 天之间的周窗口（官方周窗口 604800）。free 套餐只回 30 天窗口，
   那不是周额度，记 unavailable 并在 note 里写清窗口长度。
 - deepseek：官方 user/balance 接口读 balance_infos。key 先看环境变量，再按 credits.yaml 列的路径依次找；
-  路径可以是 JSON 配置（找 deepseek 段或 name=deepseek 的 provider 下的 key），也可以是 KEY=VALUE 的 .env 文件。
+  路径可以是 JSON 配置（只认名字恰好是 deepseek 的段或 provider；$VAR 引用不算；写了 base url 的必须是
+  api.deepseek.com），也可以是 KEY=VALUE 的 .env 文件（同名取最后一行）。
 note 只写异常类型、HTTP 状态码或找过的位置，最后再把令牌串抹一遍。
 
 payoff：本月（洛杉矶时区）API 等价金额 / 订阅月费。口径：
@@ -23,13 +24,14 @@ payoff：本月（洛杉矶时区）API 等价金额 / 订阅月费。口径：
   cache 写入按 input × 1.25，没单列价的 cache 读取按 input × 0.1。
 """
 import datetime as dt
-import getpass
 import glob
 import json
 import os
+import pwd
 import re
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import usage_data
@@ -39,7 +41,6 @@ CONFIG = os.path.join(HERE, "credits.yaml")
 HOME = os.path.expanduser("~")
 CLAUDE_CREDS = os.environ.get("USAGE_CLAUDE_CREDENTIALS", os.path.join(HOME, ".claude/.credentials.json"))
 CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
-CLAUDE_KEYCHAIN_ACCOUNT = os.environ.get("USAGE_CLAUDE_KEYCHAIN_ACCOUNT") or getpass.getuser()
 CODEX_AUTH = os.path.join(os.environ.get("CODEX_HOME", os.path.join(HOME, ".codex")), "auth.json")
 PROJECTS = os.environ.get("USAGE_CLAUDE_PROJECTS", os.path.join(HOME, ".claude/projects"))
 
@@ -167,20 +168,30 @@ def _row(cid, kind, now, status, note, used_pct=None, resets_at=None, balance=No
 
 # ---------- 三家 ----------
 
+def keychain_account(env=None):
+    """钥匙串条目的账号：USAGE_CLAUDE_KEYCHAIN_ACCOUNT 优先，否则用 pwd 查当前 uid 的登录名
+    （不看 USER / LOGNAME，launchd 里可能被改）。调用时才算，失败只影响 claude 这一行。"""
+    env = os.environ if env is None else env
+    return env.get("USAGE_CLAUDE_KEYCHAIN_ACCOUNT") or pwd.getpwuid(os.getuid()).pw_name
+
+
 def keychain_read(service=CLAUDE_KEYCHAIN_SERVICE, account=None, run=subprocess.run):
     """运行时读 macOS 钥匙串（只读）；读不到返回 None。必须带 -a：同 service 下还有一条僵死条目。"""
     try:
-        p = run(["security", "find-generic-password", "-s", service, "-a", account or CLAUDE_KEYCHAIN_ACCOUNT, "-w"],
+        p = run(["security", "find-generic-password", "-s", service, "-a", account or keychain_account(), "-w"],
                 capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, KeyError, subprocess.SubprocessError):
         return None
     return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else None
 
 
 def _expired(oauth, now):
-    """expiresAt（毫秒）已过 → True；没有这个字段按未过期处理。"""
+    """expiresAt 已过 → True。Claude Code 存毫秒；小于 1e11 的按秒处理。没有字段或不是数字按未过期处理。"""
     exp = oauth.get("expiresAt")
-    return isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp / 1000 <= now.timestamp()
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+        return False
+    secs = exp / 1000 if exp >= 1e11 else exp
+    return secs <= now.timestamp()
 
 
 def claude_token(creds_path=CLAUDE_CREDS, keychain=keychain_read, now=None):
@@ -246,6 +257,8 @@ def codex_row(now, fetch=http_get_json, auth_path=CODEX_AUTH):
         wins = [w for w in all_wins if WEEK_MIN_SECONDS <= w["limit_window_seconds"] <= WEEK_MAX_SECONDS
                 and w.get("used_percent") is not None]
         if not wins:
+            if any(WEEK_MIN_SECONDS <= w["limit_window_seconds"] <= WEEK_MAX_SECONDS for w in all_wins):
+                return _row("codex", "weekly_pct", now, "unavailable", "周窗口没有 used_percent")
             lens = sorted({_window_len(w["limit_window_seconds"]) for w in all_wins})
             return _row("codex", "weekly_pct", now, "unavailable",
                         "没有周窗口" + (f"（只有 {'、'.join(lens)}的窗口）" if lens else ""))
@@ -265,18 +278,36 @@ def _window_len(secs):
     return f"{int(secs)} 秒"
 
 
+_BASE_KEYS = ("api_base_url", "baseUrl", "base_url", "baseURL")
+
+
+def _usable_key(section):
+    """一段 provider 配置里取 key：必须是实值（不是 $VAR 引用）；若写了 base url，主机必须是 api.deepseek.com，
+    否则那是别家托管 DeepSeek 模型的 key，不能发给官方余额接口。"""
+    for bk in _BASE_KEYS:
+        if isinstance(section.get(bk), str) and section[bk]:
+            if urllib.parse.urlsplit(section[bk]).hostname != "api.deepseek.com":
+                return None
+            break
+    for kk in ("api_key", "apiKey", "key"):
+        v = section.get(kk)
+        if isinstance(v, str) and v.strip() and not v.strip().startswith("$"):
+            return v.strip()
+    return None
+
+
 def _find_deepseek_key(obj):
-    """配置 JSON 里找 deepseek 段下的 apiKey / api_key / key，或 name=deepseek 的 provider 的 key。"""
+    """配置 JSON 里找名字恰好是 deepseek 的段（{"deepseek": {...}}）或 provider（{"name": "deepseek", ...}）下的 key。"""
     if isinstance(obj, dict):
-        if "deepseek" in str(obj.get("name", "")).lower():
-            for kk in ("api_key", "apiKey", "key"):
-                if isinstance(obj.get(kk), str) and obj[kk]:
-                    return obj[kk]
+        if str(obj.get("name", "")).strip().lower() == "deepseek":
+            got = _usable_key(obj)
+            if got:
+                return got
         for k, v in obj.items():
-            if "deepseek" in str(k).lower() and isinstance(v, dict):
-                for kk in ("apiKey", "api_key", "key"):
-                    if isinstance(v.get(kk), str) and v[kk]:
-                        return v[kk]
+            if str(k).strip().lower() == "deepseek" and isinstance(v, dict):
+                got = _usable_key(v)
+                if got:
+                    return got
             got = _find_deepseek_key(v)
             if got:
                 return got
@@ -303,12 +334,14 @@ def deepseek_key(paths, env=None):
 
 
 def _read_env_key(path, name):
-    """KEY=VALUE 文件里读一个变量（允许 export 前缀和成对引号）；没有或为空返回 None。"""
+    """KEY=VALUE 文件里读一个变量（允许 export 前缀、成对引号、未加引号值后的 ` # 注释`；同名多行取最后一行，
+    与 dotenv 一致）。没有、为空或是 $VAR 引用返回 None。"""
     try:
         with open(os.path.expanduser(path), encoding="utf-8") as f:
             lines = f.read().splitlines()
     except (OSError, UnicodeDecodeError):
         return None
+    found = None
     for line in lines:
         s = line.strip()
         if s.startswith("export "):
@@ -318,8 +351,10 @@ def _read_env_key(path, name):
             v = v.strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
                 v = v[1:-1]
-            return v or None
-    return None
+            else:
+                v = re.split(r"\s+#", v, maxsplit=1)[0].strip()
+            found = v
+    return found if found and not found.startswith("$") else None
 
 
 def deepseek_row(now, cfg, fetch=http_get_json, env=None):
