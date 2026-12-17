@@ -204,6 +204,12 @@ dialog p { margin-top: var(--s2); }
 .u-big span { font-size: var(--fs-15); color: var(--text-2); }
 .u-split { font-size: var(--fs-13); color: var(--text-2); margin-top: var(--s1); }
 .u-quota { font-size: var(--fs-13); margin-top: var(--s1); }
+/* schema 2 额度卡：每家一行，读不到的行（.muted）变灰写原因 */
+.u-credits { margin-top: var(--s1); display: grid; gap: 2px; font-size: var(--fs-13); }
+.u-credit { display: flex; justify-content: space-between; gap: var(--s1); }
+.u-credit .v { font-variant-numeric: tabular-nums; text-align: right; }
+.u-credit.muted .v { overflow-wrap: anywhere; }
+.u-payoff { font-size: var(--fs-13); margin-top: var(--s1); font-variant-numeric: tabular-nums; }
 .u-bars { display: grid; grid-template-columns: repeat(7, 1fr); gap: var(--s1); align-items: end; height: 160px; padding-top: var(--s2); }
 .u-col { display: flex; flex-direction: column; align-items: stretch; justify-content: flex-end; height: 100%; background: none; border: 0; border-bottom: 2px solid transparent; padding: 0; cursor: pointer; min-width: 0; }
 .u-col.sel { border-bottom-color: var(--text); }

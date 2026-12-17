@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """用量看板采集（P2）：usage_data rows → usage.json（schema 见 README「usage.json」段 / 设计稿 §3.2，30 天滚动）。
+schema 2：多 credits（claude / codex / deepseek 三行额度）和 payoff（本月回本），见 usage_credits.py；
+旧 quota 保留，从 claude 那行推出，五小时字段恒为 null。读数据起点取「30 天前」与「本月 1 日」里更早的那个。
 
 正常模式：存快照 snapshot-usage.json（CACHE_DIR），build_home 把它写成 home-data 分支的 usage.json 一起提交推送。
 --dry-run：只打印到 stdout，不写任何文件。
@@ -13,6 +15,7 @@ import json
 import sys
 from collections import defaultdict
 
+import usage_credits
 import usage_data
 import usage_transcripts
 
@@ -145,18 +148,27 @@ def week_summary(days_by_date, today):
             "vs_last_week_pct": round((cost(this) - lc) / lc * 100) if lc else None, "fable_cost_usd": _r(fable)}
 
 
-def build(rows, today, now=None, days=DAYS, scan=None):
+def since_date(today, days=DAYS):
+    """读数据的起点：30 天前与本月 1 日里更早的那个（好算整月回本）。"""
+    return min(today - dt.timedelta(days=days - 1), today.replace(day=1)).isoformat()
+
+
+def build(rows, today, now=None, days=DAYS, scan=None, credits=None, payoff=None):
+    """credits / payoff 由 usage_credits 算好传入（build 本身不联网）；不传则 credits 为空、payoff 为 null。"""
     now = now or dt.datetime.now(usage_data.TZ)
     by_day = defaultdict(list)
     for r in rows:
         by_day[r["day"]].append(r)
     dates = [(today - dt.timedelta(days=i)).isoformat() for i in range(days)]
     day_objs = [day_summary(d, by_day.get(d, []), scan) for d in dates]   # 新的在前
+    credits = list(credits or [])
     return {
-        "schema": 1,
+        "schema": 2,
         "generated": now.replace(microsecond=0).isoformat(),
         "tz": "America/Los_Angeles",
-        "quota": {"seven_day_pct": None, "resets_at": None, "five_hour_pct": None, "source": "none", "as_of": None},
+        "quota": usage_credits.quota_from_credits(credits),   # 旧字段保留：从 claude 那行推出
+        "credits": credits,
+        "payoff": payoff,
         "days": day_objs,
         "week": week_summary({d["date"]: d for d in day_objs}, today),
     }
@@ -169,8 +181,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
     now = dt.datetime.now(usage_data.TZ)
     today = now.date()
-    since = (today - dt.timedelta(days=DAYS - 1)).isoformat()
-    usage = build(usage_data.load_rows(since, today.isoformat()), today, now, scan=usage_transcripts.scan_task)
+    rows = usage_data.load_rows(since_date(today), today.isoformat())
+    cfg = usage_credits.load_config()
+    usage = build(rows, today, now, scan=usage_transcripts.scan_task,
+                  credits=usage_credits.collect_credits(cfg, now), payoff=usage_credits.payoff(rows, today, cfg, now))
     if a.dry_run:
         out = usage
         if a.day:

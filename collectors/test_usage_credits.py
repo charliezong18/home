@@ -1,0 +1,279 @@
+"""usage_credits：额度三行 + 本月回本。全用模拟响应，不联网、不读真凭据；假令牌都是明显的占位串。"""
+import datetime as dt
+import json
+import os
+import shutil
+import tempfile
+import unittest
+import urllib.error
+
+import collect_usage
+import usage_credits as uc
+from usage_data import TZ
+
+FAKE_TOKEN = "test-token-placeholder"
+FAKE_KEY = "fake-key"
+FAKE_ACCOUNT = "fake-account"
+NOW = dt.datetime(2026, 12, 15, 9, 30, tzinfo=TZ)
+
+
+def no_keychain():
+    return None
+
+
+class Fetch:
+    """记录调用的假 fetch：responses = {url: dict | Exception}。"""
+
+    def __init__(self, responses):
+        self.responses = responses
+        self.calls = []
+
+    def __call__(self, url, headers):
+        self.calls.append((url, headers))
+        r = self.responses.get(url)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+def http_error(url, code):
+    return urllib.error.HTTPError(url, code, "x", {}, None)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.cfg = uc.load_config()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def write(self, name, obj):
+        p = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(obj if isinstance(obj, str) else json.dumps(obj))
+        return p
+
+    def claude_creds(self):
+        return self.write("claude.json", {"claudeAiOauth": {"accessToken": FAKE_TOKEN}})
+
+    def codex_auth(self):
+        return self.write("codex.json", {"tokens": {"access_token": FAKE_TOKEN, "account_id": FAKE_ACCOUNT}})
+
+
+class ConfigTest(Base):
+    def test_simple_parser_reads_credits_yaml(self):
+        with open(uc.CONFIG, encoding="utf-8") as f:
+            c = uc.parse_simple_yaml(f.read())
+        self.assertEqual(c["monthly_fee_usd"], 200)
+        self.assertEqual(c["cache_write_multiplier"], 1.25)
+        self.assertEqual(c["prices"]["fable-5-2"], {"input": 8, "output": 40, "cache_read": 0.2})
+        self.assertEqual(c["prices"]["opus-5-5"]["cache_read"], 0.2)
+        self.assertEqual(c["prices"]["haiku-5-5"], {"input": 0.1, "output": 0.5})
+        self.assertEqual(c["prices"]["sonnet-4-6"], {"input": 3, "output": 15})
+        self.assertEqual(len(c["prices"]), 13)
+        self.assertTrue(all(isinstance(p, str) for p in c["deepseek_key_paths"]))
+        self.assertEqual(c, self.cfg)          # 与 load_config 结果一致（有无 PyYAML 都一样）
+
+    def test_parser_comments_and_lists(self):
+        c = uc.parse_simple_yaml("# 头注释\na: 1  # 尾注释\nb:\n  - x\n  - 'y z'\nc:\n  d: true\n")
+        self.assertEqual(c, {"a": 1, "b": ["x", "y z"], "c": {"d": True}})
+
+
+class ClaudeTest(Base):
+    def test_ok_from_credentials_file(self):
+        f = Fetch({uc.CLAUDE_URL: {"seven_day": {"utilization": 43.21, "resets_at": "2026-12-18T01:00:00Z"},
+                                   "five_hour": {"utilization": 9}}})
+        r = uc.claude_row(NOW, f, creds_path=self.claude_creds(), keychain=no_keychain)
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(r["kind"], "weekly_pct")
+        self.assertEqual(r["used_pct"], 43.2)
+        self.assertEqual(r["resets_at"], "2026-12-17T17:00:00-08:00")
+        self.assertIsNone(r["note"])
+        self.assertEqual(f.calls[0][1]["Authorization"], f"Bearer {FAKE_TOKEN}")
+
+    def test_keychain_fallback(self):
+        f = Fetch({uc.CLAUDE_URL: {"seven_day": {"utilization": 10, "resets_at": None}}})
+        kc = lambda: json.dumps({"claudeAiOauth": {"accessToken": FAKE_TOKEN}})
+        r = uc.claude_row(NOW, f, creds_path=os.path.join(self.dir, "missing.json"), keychain=kc)
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(r["used_pct"], 10.0)
+
+    def test_no_credentials_unavailable_without_fetch(self):
+        f = Fetch({})
+        r = uc.claude_row(NOW, f, creds_path=os.path.join(self.dir, "missing.json"), keychain=no_keychain)
+        self.assertEqual(r["status"], "unavailable")
+        self.assertIn("钥匙串", r["note"])
+        self.assertEqual(f.calls, [])
+
+    def test_http_error(self):
+        f = Fetch({uc.CLAUDE_URL: http_error(uc.CLAUDE_URL, 401)})
+        r = uc.claude_row(NOW, f, creds_path=self.claude_creds(), keychain=no_keychain)
+        self.assertEqual((r["status"], r["note"]), ("error", "HTTP 401"))
+        self.assertIsNone(r["used_pct"])
+
+    def test_missing_seven_day(self):
+        r = uc.claude_row(NOW, Fetch({uc.CLAUDE_URL: {"five_hour": {}}}), creds_path=self.claude_creds(), keychain=no_keychain)
+        self.assertEqual(r["status"], "unavailable")
+
+
+class CodexTest(Base):
+    def test_picks_week_window(self):
+        resp = {"rate_limit": {"primary_window": {"used_percent": 80, "limit_window_seconds": 18000, "reset_at": 1765900000},
+                               "secondary_window": {"used_percent": 27.5, "limit_window_seconds": 604800, "reset_at": 1766300000}}}
+        f = Fetch({uc.CODEX_URL: resp})
+        r = uc.codex_row(NOW, f, auth_path=self.codex_auth())
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(r["used_pct"], 27.5)
+        self.assertEqual(r["resets_at"], uc._iso(1766300000))
+        self.assertEqual(f.calls[0][1]["ChatGPT-Account-Id"], FAKE_ACCOUNT)
+
+    def test_no_week_window_unavailable(self):
+        resp = {"rate_limit": {"primary_window": {"used_percent": 80, "limit_window_seconds": 18000}}}
+        r = uc.codex_row(NOW, Fetch({uc.CODEX_URL: resp}), auth_path=self.codex_auth())
+        self.assertEqual(r["status"], "unavailable")
+
+    def test_no_auth_unavailable(self):
+        f = Fetch({})
+        r = uc.codex_row(NOW, f, auth_path=os.path.join(self.dir, "missing.json"))
+        self.assertEqual(r["status"], "unavailable")
+        self.assertEqual(f.calls, [])
+
+
+class DeepSeekTest(Base):
+    RESP = {"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "110.50", "granted_balance": "0"}]}
+
+    def test_env_key(self):
+        f = Fetch({uc.DEEPSEEK_URL: self.RESP})
+        r = uc.deepseek_row(NOW, {"deepseek_key_paths": []}, f, env={"DEEPSEEK_API_KEY": FAKE_KEY})
+        self.assertEqual((r["status"], r["kind"], r["balance"], r["currency"]), ("ok", "balance", 110.5, "CNY"))
+        self.assertEqual(f.calls[0][1]["Authorization"], f"Bearer {FAKE_KEY}")
+
+    def test_key_from_config_path_in_order(self):
+        p1 = self.write("a.json", {"other": {}})
+        p2 = self.write("b.json", {"models": {"providers": {"deepseek": {"apiKey": FAKE_KEY}}}})
+        f = Fetch({uc.DEEPSEEK_URL: self.RESP})
+        r = uc.deepseek_row(NOW, {"deepseek_key_paths": [p1, p2]}, f, env={})
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(f.calls[0][1]["Authorization"], f"Bearer {FAKE_KEY}")
+
+    def test_no_key_lists_locations(self):
+        p = os.path.join(self.dir, "missing.json")
+        r = uc.deepseek_row(NOW, {"deepseek_key_paths": [p]}, Fetch({}), env={})
+        self.assertEqual(r["status"], "unavailable")
+        self.assertIn("DEEPSEEK_API_KEY", r["note"])
+        self.assertIn(p, r["note"])
+
+
+class IsolationAndScrubTest(Base):
+    def test_one_failure_only_affects_its_row(self):
+        f = Fetch({uc.CLAUDE_URL: RuntimeError("boom"),
+                   uc.CODEX_URL: {"rate_limit": {"w": {"used_percent": 5, "limit_window_seconds": 604800}}},
+                   uc.DEEPSEEK_URL: DeepSeekTest.RESP})
+        rows = uc.collect_credits(self.cfg, NOW, f,
+                                  claude_kw={"creds_path": self.claude_creds(), "keychain": no_keychain},
+                                  codex_kw={"auth_path": self.codex_auth()}, env={"DEEPSEEK_API_KEY": FAKE_KEY})
+        self.assertEqual([r["id"] for r in rows], ["claude", "codex", "deepseek"])
+        self.assertEqual([r["status"] for r in rows], ["error", "ok", "ok"])
+        self.assertEqual(rows[0]["note"], "RuntimeError")
+        for r in rows:
+            self.assertEqual(set(r), {"id", "label", "kind", "used_pct", "resets_at", "balance", "currency", "status", "note", "as_of"})
+            self.assertEqual(r["as_of"], "2026-12-15T09:30:00-08:00")
+
+    def test_token_never_in_note(self):
+        self.assertNotIn(FAKE_TOKEN, uc.scrub(f"failed with {FAKE_TOKEN} and Bearer {FAKE_KEY}", [FAKE_TOKEN]))
+        self.assertNotIn(FAKE_KEY, uc.scrub(f"Authorization: Bearer {FAKE_KEY}", []))
+        # 即使异常消息里带了令牌，note 里也只有类型名
+        f = Fetch({uc.CLAUDE_URL: ValueError(f"bad token {FAKE_TOKEN}"), uc.CODEX_URL: ValueError(FAKE_TOKEN),
+                   uc.DEEPSEEK_URL: ValueError(FAKE_KEY)})
+        rows = uc.collect_credits(self.cfg, NOW, f,
+                                  claude_kw={"creds_path": self.claude_creds(), "keychain": no_keychain},
+                                  codex_kw={"auth_path": self.codex_auth()}, env={"DEEPSEEK_API_KEY": FAKE_KEY})
+        blob = json.dumps(rows)
+        self.assertNotIn(FAKE_TOKEN, blob)
+        self.assertNotIn(FAKE_KEY, blob)
+        self.assertNotIn(FAKE_ACCOUNT, blob)
+
+    def test_quota_from_credits(self):
+        ok = uc._row("claude", "weekly_pct", NOW, "ok", None, used_pct=43.2, resets_at="2026-12-17T17:00:00-08:00")
+        q = uc.quota_from_credits([ok])
+        self.assertEqual((q["seven_day_pct"], q["source"], q["five_hour_pct"]), (43.2, "oauth", None))
+        bad = uc._row("claude", "weekly_pct", NOW, "error", "HTTP 401")
+        q = uc.quota_from_credits([bad])
+        self.assertEqual((q["seven_day_pct"], q["source"], q["five_hour_pct"]), (None, "none", None))
+
+
+class PayoffTest(Base):
+    def test_price_for(self):
+        p = self.cfg["prices"]
+        self.assertEqual(uc.price_for("opus-5-5", p)["input"], 4)
+        self.assertEqual(uc.price_for("claude-opus-5-5[1m]", p)["input"], 4)
+        self.assertEqual(uc.price_for("anthropic/claude-fable-5-2", p)["output"], 40)
+        self.assertEqual(uc.price_for("fable-5-20260101", p)["input"], 10)
+        self.assertEqual(uc.price_for("claude-sonnet-4.6", p)["input"], 3)
+        self.assertIsNone(uc.price_for("deepseek-chat", p))
+        self.assertIsNone(uc.price_for("<synthetic>", p))
+
+    def test_token_cost_cache_rules(self):
+        u = {"input_tokens": 1e6, "output_tokens": 1e6, "cache_creation_input_tokens": 1e6, "cache_read_input_tokens": 1e6}
+        # opus-5-5：4 + 20 + 4×1.25 + 0.20（单列 cache 读价）
+        self.assertAlmostEqual(uc.token_cost(u, self.cfg["prices"]["opus-5-5"], self.cfg), 29.2)
+        # opus-4-6：5 + 25 + 5×1.25 + 5×0.1（没有单列价）
+        self.assertAlmostEqual(uc.token_cost(u, self.cfg["prices"]["opus-4-6"], self.cfg), 36.75)
+
+    def write_session(self, sid, lines):
+        return self.write(os.path.join("projects", "p", f"{sid}.jsonl"), "\n".join(json.dumps(x) for x in lines) + "\n")
+
+    def asst(self, mid, ts, model="claude-opus-5-5", sid="s-local", inp=1_000_000, out=0):
+        return {"type": "assistant", "sessionId": sid, "requestId": "r-" + mid, "timestamp": ts,
+                "message": {"id": mid, "model": model, "usage": {"input_tokens": inp, "output_tokens": out}}}
+
+    def test_local_sessions_dedupe_exclude_month(self):
+        self.write_session("s-local", [self.asst("m1", "2026-12-10T18:00:00Z"),
+                                       self.asst("m1", "2026-12-10T18:00:01Z"),          # 流式重复行
+                                       self.asst("m2", "2026-11-20T18:00:00Z"),          # 上个月
+                                       self.asst("m3", "2026-12-11T18:00:00Z", model="<synthetic>"),
+                                       {"type": "user", "message": {"content": "正文不读"}}])
+        self.write_session("s-worker", [self.asst("w1", "2026-12-10T18:00:00Z", sid="s-worker")])
+        projects = os.path.join(self.dir, "projects")
+        got = uc.local_sessions_cost("2026-12-01", "2026-12-15", self.cfg, {"s-worker"}, projects)
+        self.assertAlmostEqual(got, 4.0)
+
+    def test_payoff(self):
+        self.write_session("s-local", [self.asst("m1", "2026-12-10T18:00:00Z")])
+        rows = [
+            {"day": "2026-12-14", "source": "worker", "billing": "plan", "model": "opus-5-5", "cost_usd": 100.0, "session_id": "s-w"},
+            {"day": "2026-12-14", "source": "worker", "billing": "api", "model": "opus-5-5", "cost_usd": 50.0, "session_id": "s-a"},
+            {"day": "2026-11-30", "source": "worker", "billing": "plan", "model": "opus-5-5", "cost_usd": 999.0},
+            {"day": "2026-12-13", "source": "hermes_main", "billing": "plan", "model": "opus-5-5", "cost_usd": 30.0},
+            {"day": "2026-12-13", "source": "hermes_cron_other", "billing": "plan", "model": "deepseek-chat", "cost_usd": 7.0},
+        ]
+        p = uc.payoff(rows, dt.date(2026, 12, 15), self.cfg, NOW, projects=os.path.join(self.dir, "projects"))
+        self.assertEqual(set(p), {"month", "fee_usd", "api_equiv_usd", "ratio", "status", "note", "as_of"})
+        self.assertEqual((p["month"], p["fee_usd"], p["status"]), ("2026-12", 200.0, "ok"))
+        self.assertEqual(p["api_equiv_usd"], 134.0)       # 100 worker + 30 Hermes Claude + 4 本地
+        self.assertEqual(p["ratio"], 0.67)
+
+
+class CollectUsageSchema2Test(unittest.TestCase):
+    def test_since_date_covers_month_start(self):
+        self.assertEqual(collect_usage.since_date(dt.date(2026, 12, 31)), "2026-12-01")
+        self.assertEqual(collect_usage.since_date(dt.date(2026, 12, 15)), "2026-11-16")
+
+    def test_build_schema2(self):
+        credits = [uc._row("claude", "weekly_pct", NOW, "ok", None, used_pct=50.0, resets_at=None),
+                   uc._row("codex", "weekly_pct", NOW, "unavailable", "没找到凭据：Codex auth 文件"),
+                   uc._row("deepseek", "balance", NOW, "ok", None, balance=1.0, currency="CNY")]
+        pay = {"month": "2026-12", "fee_usd": 200.0, "api_equiv_usd": 10.0, "ratio": 0.05, "status": "ok", "note": None, "as_of": None}
+        u = collect_usage.build([], NOW.date(), NOW, credits=credits, payoff=pay)
+        self.assertEqual(u["schema"], 2)
+        self.assertEqual(u["credits"], credits)
+        self.assertEqual(u["payoff"], pay)
+        self.assertEqual(u["quota"]["seven_day_pct"], 50.0)
+        self.assertIsNone(u["quota"]["five_hour_pct"])
+        self.assertEqual(len(u["days"]), 30)
+
+
+if __name__ == "__main__":
+    unittest.main()

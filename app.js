@@ -214,15 +214,19 @@ function renderUsage(u, err) {
   const isLatest = d === days[0];
   const tot = d.total || {};
   const worker = +((d.by_source || {}).worker || {}).cost_usd || 0;
+  // schema 2：credits 额度卡 + 本月回本；schema 1（没有 credits 数组）仍按旧 quota 一行显示
   const q = u.quota || {};
   const quota = Number.isFinite(+q.seven_day_pct) && q.seven_day_pct != null
     ? `周额度 7d：${Math.round(+q.seven_day_pct)}%${q.resets_at ? `（重置 ${String(q.resets_at).slice(5, 16).replace('T', ' ')}）` : ''}`
     : '额度待标定';
+  const quotaEls = Array.isArray(u.credits)
+    ? [h('div', { class: 'u-credits' }, ...u.credits.filter((c) => c && typeof c === 'object').map(creditRow)), payoffRow(u.payoff)]
+    : [h('p', { class: `u-quota${quota === '额度待标定' ? ' muted' : ''}` }, quota)];
   $('u-today').replaceChildren(
     h('div', { class: 'kicker' }, `${isLatest ? '今日' : md(d.date)} · 订阅等价（API 价目估算）`),
     h('div', { class: 'u-big' }, h('b', {}, usd(tot.cost_usd)), h('span', {}, ` / ${tokM(tot.tokens_m)} token`)),
     h('p', { class: 'u-split' }, `Hermes ${usd(hermesCost(d))} · worker ${usd(worker)} · ${tot.runs || 0} 个任务 · ${tot.sessions || 0} 个 cron/local 会话`),
-    h('p', { class: `u-quota${quota === '额度待标定' ? ' muted' : ''}` }, quota),
+    ...quotaEls,
     u.week ? h('p', { class: 'u-split muted' }, `本周 ${u.week.iso || ''} ${usd(u.week.cost_usd)}${u.week.vs_last_week_pct != null ? `（比上周同期 ${u.week.vs_last_week_pct > 0 ? '+' : ''}${u.week.vs_last_week_pct}%）` : ''}${+u.week.fable_cost_usd ? ` · Fable ${usd(u.week.fable_cost_usd)}` : ''}`) : null);
 
   // 近 7 天堆叠柱（旧→新，左→右）：高度按 7 天最大值归一，段高用 CSSOM 赋值（CSP style-src 'self'）
@@ -281,6 +285,25 @@ function renderUsage(u, err) {
       h('span', { class: 't' }, `${kindText[x.kind] || x.kind || ''}${x.count ? ` ×${x.count}` : ''}${x.code != null ? ` (exit ${x.code})` : ''}`), h('span', { class: 'v' }, ''))));
 }
 
+// 额度卡一行：ok 显示百分比 / 余额；读不到（unavailable / error）变灰写原因
+const fmtReset = (s) => (s ? `（重置 ${String(s).slice(5, 16).replace('T', ' ')}）` : '');
+function creditRow(c) {
+  const ok = c.status === 'ok';
+  let v;
+  if (!ok) v = `读不到${c.note ? `：${c.note}` : ''}`;
+  else if (c.kind === 'balance') v = `余额 ${c.currency === 'CNY' ? '¥' : c.currency === 'USD' ? '$' : ''}${(+c.balance || 0).toFixed(2)}${c.currency && c.currency !== 'CNY' && c.currency !== 'USD' ? ` ${c.currency}` : ''}`;
+  else v = `${Math.round(+c.used_pct || 0)}%${fmtReset(c.resets_at)}`;
+  return h('div', { class: `u-credit${ok ? '' : ' muted'}`, title: c.as_of ? `as_of ${c.as_of}` : '' },
+    h('span', { class: 'k' }, String(c.label || c.id || '')), h('span', { class: 'v' }, v));
+}
+
+function payoffRow(p) {
+  if (!p || typeof p !== 'object') return h('p', { class: 'u-payoff muted' }, '本月回本：暂无数据');
+  if (p.status !== 'ok') return h('p', { class: 'u-payoff muted' }, `本月回本：读不到${p.note ? `（${p.note}）` : ''}`);
+  return h('p', { class: 'u-payoff', title: p.note || '' },
+    `本月回本 ${p.month || ''}：API 等价 ${usd(p.api_equiv_usd)} / 月费 ${usd(p.fee_usd)}${p.ratio != null ? ` = ${(+p.ratio).toFixed(1)}×` : ''}`);
+}
+
 // ?demo=1 用量夹具：虚构数字，不读网络
 function demoUsage() {
   const day = (n) => { const x = new Date(); x.setDate(x.getDate() - n); return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`; };
@@ -303,7 +326,15 @@ function demoUsage() {
       billing_api_runs: 0,
     };
   });
-  return { schema: 1, generated: new Date().toISOString(), quota: { seven_day_pct: null, resets_at: null, five_hour_pct: null, source: 'none', as_of: null },
+  const asOf = new Date().toISOString();
+  const reset = new Date(Date.now() + 3 * 86400e3).toISOString();
+  return { schema: 2, generated: asOf, quota: { seven_day_pct: 43.2, resets_at: reset, five_hour_pct: null, source: 'oauth', as_of: asOf },
+    credits: [
+      { id: 'claude', label: 'Claude 订阅 · 周额度', kind: 'weekly_pct', used_pct: 43.2, resets_at: reset, balance: null, currency: null, status: 'ok', note: null, as_of: asOf },
+      { id: 'codex', label: 'Codex · 周额度', kind: 'weekly_pct', used_pct: null, resets_at: null, balance: null, currency: null, status: 'unavailable', note: '没找到凭据：Codex auth 文件', as_of: asOf },
+      { id: 'deepseek', label: 'DeepSeek · 余额', kind: 'balance', used_pct: null, resets_at: null, balance: 110.5, currency: 'CNY', status: 'ok', note: null, as_of: asOf },
+    ],
+    payoff: { month: day(0).slice(0, 7), fee_usd: 200, api_equiv_usd: 1830, ratio: 9.15, status: 'ok', note: 'worker $1200.00 · Hermes Claude $500.00 · 本地会话 $130.00', as_of: asOf },
     days, week: { iso: '2026-W48', cost_usd: 420, vs_last_week_pct: -12, fable_cost_usd: 30 } };
 }
 
