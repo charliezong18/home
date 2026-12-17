@@ -1690,7 +1690,7 @@ def ensure_dispatch(job, scope, cfg, deps, wt, git_read=()):
     outd = out_dir(job, cfg)
     os.makedirs(outd, exist_ok=True)
     settings = os.path.join(d, "worker.settings.json")
-    args = ["create", "--template", "build", "--complex", "--max-turns", "60", "--task-id", tid,
+    args = ["create", "--template", "build", "--complex", "--max-turns", "60", "--task-id", tid, "--billing", "plan",
             "--question", f"门下画可自动执行：{job.get('title')}", "--context", worker_brief(job, scope, cfg, wt),
             "--cwd", wt or outd, "--add-dir", outd]
     tools = worker_tools(scope, wt, outd)
@@ -2516,7 +2516,7 @@ def do_refresh_dispatch(job, cfg, deps):
 
 def hd_sandboxed(deps, tid, question, context, settings, hd_tools, box):
     """hd 建账 + 取派工命令，再经唯一入口 sandbox_worker 重写 argv。"""
-    args = ["create", "--template", "build", "--complex", "--max-turns", "60", "--task-id", tid,
+    args = ["create", "--template", "build", "--complex", "--max-turns", "60", "--task-id", tid, "--billing", "plan",
             "--question", question, "--context", context, "--cwd", box["cwd"]]
     for t in hd_tools:
         args += ["--allowed-tool", t]
