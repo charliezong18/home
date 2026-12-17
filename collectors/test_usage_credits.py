@@ -117,6 +117,47 @@ class ClaudeTest(Base):
         r = uc.claude_row(NOW, Fetch({uc.CLAUDE_URL: {"five_hour": {}}}), creds_path=self.claude_creds(), keychain=no_keychain)
         self.assertEqual(r["status"], "unavailable")
 
+    def test_keychain_read_passes_account(self):
+        # 钥匙串里同一 service 有两条：Claude Code 自己写的（acct=登录用户）和第三方 app 留下的僵死条目。
+        # 不带 -a 会读到僵死那条 → 401。必须带 -a 账号。
+        seen = []
+
+        class P:
+            returncode, stdout = 0, '{"claudeAiOauth": {"accessToken": "test-token-placeholder"}}'
+
+        def run(args, **kw):
+            seen.append(args)
+            return P()
+        out = uc.keychain_read(account="test-user", run=run)
+        self.assertIn("test-token-placeholder", out)
+        self.assertEqual(seen[0][:2], ["security", "find-generic-password"])
+        self.assertIn("-a", seen[0])
+        self.assertEqual(seen[0][seen[0].index("-a") + 1], "test-user")
+        self.assertEqual(seen[0][seen[0].index("-s") + 1], uc.CLAUDE_KEYCHAIN_SERVICE)
+
+    def test_default_keychain_account_is_login_user(self):
+        self.assertTrue(isinstance(uc.CLAUDE_KEYCHAIN_ACCOUNT, str) and uc.CLAUDE_KEYCHAIN_ACCOUNT)
+
+    def _ms(self, delta_hours):
+        return int((NOW.timestamp() + delta_hours * 3600) * 1000)
+
+    def test_expired_token_unavailable_without_fetch(self):
+        # 过期的令牌不去打接口，也不刷新（刷新会轮换 refresh token、需要写回，这里只读）
+        p = self.write("claude.json", {"claudeAiOauth": {"accessToken": FAKE_TOKEN, "expiresAt": self._ms(-2)}})
+        f = Fetch({})
+        r = uc.claude_row(NOW, f, creds_path=p, keychain=no_keychain)
+        self.assertEqual(r["status"], "unavailable")
+        self.assertIn("过期", r["note"])
+        self.assertEqual(f.calls, [])
+
+    def test_expired_file_falls_back_to_fresh_keychain(self):
+        p = self.write("claude.json", {"claudeAiOauth": {"accessToken": "stale-placeholder", "expiresAt": self._ms(-2)}})
+        kc = lambda: json.dumps({"claudeAiOauth": {"accessToken": FAKE_TOKEN, "expiresAt": self._ms(5)}})
+        f = Fetch({uc.CLAUDE_URL: {"seven_day": {"utilization": 12, "resets_at": None}}})
+        r = uc.claude_row(NOW, f, creds_path=p, keychain=kc)
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(f.calls[0][1]["Authorization"], f"Bearer {FAKE_TOKEN}")
+
 
 class CodexTest(Base):
     def test_picks_week_window(self):
@@ -139,6 +180,23 @@ class CodexTest(Base):
         r = uc.codex_row(NOW, f, auth_path=os.path.join(self.dir, "missing.json"))
         self.assertEqual(r["status"], "unavailable")
         self.assertEqual(f.calls, [])
+
+    def test_monthly_window_is_not_weekly(self):
+        # free 套餐只回一个 30 天窗口（放在 primary_window）；它不是周额度，不能当周额度显示
+        resp = {"rate_limit": {"primary_window": {"used_percent": 0, "limit_window_seconds": 2592000, "reset_at": 1800066567},
+                               "secondary_window": None}}
+        r = uc.codex_row(NOW, Fetch({uc.CODEX_URL: resp}), auth_path=self.codex_auth())
+        self.assertEqual(r["status"], "unavailable")
+        self.assertIsNone(r["used_pct"])
+        self.assertIsNone(r["resets_at"])
+        self.assertIn("30 天", r["note"])
+
+    def test_picks_weekly_even_when_monthly_present(self):
+        resp = {"rate_limit": {"primary_window": {"used_percent": 3, "limit_window_seconds": 2592000, "reset_at": 1800066567},
+                               "secondary_window": {"used_percent": 41, "limit_window_seconds": 604800, "reset_at": 1766300000}}}
+        r = uc.codex_row(NOW, Fetch({uc.CODEX_URL: resp}), auth_path=self.codex_auth())
+        self.assertEqual((r["status"], r["used_pct"]), ("ok", 41.0))
+        self.assertEqual(r["resets_at"], uc._iso(1766300000))
 
 
 class DeepSeekTest(Base):
@@ -164,6 +222,35 @@ class DeepSeekTest(Base):
         self.assertEqual(r["status"], "unavailable")
         self.assertIn("DEEPSEEK_API_KEY", r["note"])
         self.assertIn(p, r["note"])
+
+    def test_key_from_env_file(self):
+        for i, line in enumerate((f"DEEPSEEK_API_KEY={FAKE_KEY}", f"export DEEPSEEK_API_KEY='{FAKE_KEY}'",
+                                  f'DEEPSEEK_API_KEY="{FAKE_KEY}"  ')):
+            p = self.write(f"c{i}/credentials.env", f"# 注释\nOTHER=1\nDEEPSEEK_MODEL=deepseek-chat\n{line}\n")
+            f = Fetch({uc.DEEPSEEK_URL: self.RESP})
+            r = uc.deepseek_row(NOW, {"deepseek_key_paths": [p]}, f, env={})
+            self.assertEqual(r["status"], "ok", line)
+            self.assertEqual(f.calls[0][1]["Authorization"], f"Bearer {FAKE_KEY}")
+
+    def test_env_file_without_key_moves_on(self):
+        p1 = self.write("a/credentials.env", "DEEPSEEK_MODEL=deepseek-chat\nDEEPSEEK_API_KEY=\n")
+        p2 = self.write("b/credentials.env", f"DEEPSEEK_API_KEY={FAKE_KEY}\n")
+        f = Fetch({uc.DEEPSEEK_URL: self.RESP})
+        r = uc.deepseek_row(NOW, {"deepseek_key_paths": [p1, p2]}, f, env={})
+        self.assertEqual(r["status"], "ok")
+
+    def test_key_from_claude_code_router_config(self):
+        p = self.write("ccr.json", {"Providers": [{"name": "openrouter", "api_key": "other-placeholder"},
+                                                  {"name": "deepseek", "api_key": FAKE_KEY}]})
+        f = Fetch({uc.DEEPSEEK_URL: self.RESP})
+        r = uc.deepseek_row(NOW, {"deepseek_key_paths": [p]}, f, env={})
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(f.calls[0][1]["Authorization"], f"Bearer {FAKE_KEY}")
+
+    def test_configured_paths_are_current_locations(self):
+        paths = self.cfg["deepseek_key_paths"]
+        self.assertFalse(any(".openclaw" in p for p in paths))      # OpenClaw 已停用
+        self.assertEqual(paths[0], "~/.config/investor-feeds/credentials.env")
 
 
 class IsolationAndScrubTest(Base):

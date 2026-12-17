@@ -4,9 +4,15 @@
 credits：三家各自 try，失败只影响那一行；每行带 status（ok / unavailable / error）、note、as_of。
 - claude：Anthropic oauth usage 接口，只读 seven_day 的 utilization / resets_at。凭据先读 Claude Code 的
   credentials 文件，没有再在运行时读钥匙串里的 Claude Code 凭据。只读，不刷新、不写回。
+  钥匙串里同一 service 有两条：acct=登录用户 那条是 Claude Code 自己写、自己刷新的；acct 为空那条是
+  已停用的第三方菜单栏 app 留下的僵死条目（2026-08 起过期）。不带 -a 读到的是僵死那条 → HTTP 401，
+  所以必须带 -a（与 ~/SwiftBarPlugins/ai-usage.5m.py 一致）。expiresAt 已过的令牌跳过、不打接口；
+  不在这里刷新——刷新会轮换 refresh token，只有写回才不会把 Claude Code 自己那份作废。
 - codex：chatgpt.com backend-api 的 wham/usage，凭据读 Codex CLI 的 auth 文件，只读不刷新；
-  取 rate_limit 下 limit_window_seconds ≥ 6 天的窗口。读不到就 unavailable。
-- deepseek：官方 user/balance 接口读 balance_infos。key 先看环境变量，再按 credits.yaml 列的路径依次找。
+  只认 limit_window_seconds 在 6–8 天之间的周窗口（官方周窗口 604800）。free 套餐只回 30 天窗口，
+  那不是周额度，记 unavailable 并在 note 里写清窗口长度。
+- deepseek：官方 user/balance 接口读 balance_infos。key 先看环境变量，再按 credits.yaml 列的路径依次找；
+  路径可以是 JSON 配置（找 deepseek 段或 name=deepseek 的 provider 下的 key），也可以是 KEY=VALUE 的 .env 文件。
 note 只写异常类型、HTTP 状态码或找过的位置，最后再把令牌串抹一遍。
 
 payoff：本月（洛杉矶时区）API 等价金额 / 订阅月费。口径：
@@ -17,6 +23,7 @@ payoff：本月（洛杉矶时区）API 等价金额 / 订阅月费。口径：
   cache 写入按 input × 1.25，没单列价的 cache 读取按 input × 0.1。
 """
 import datetime as dt
+import getpass
 import glob
 import json
 import os
@@ -32,6 +39,7 @@ CONFIG = os.path.join(HERE, "credits.yaml")
 HOME = os.path.expanduser("~")
 CLAUDE_CREDS = os.environ.get("USAGE_CLAUDE_CREDENTIALS", os.path.join(HOME, ".claude/.credentials.json"))
 CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
+CLAUDE_KEYCHAIN_ACCOUNT = os.environ.get("USAGE_CLAUDE_KEYCHAIN_ACCOUNT") or getpass.getuser()
 CODEX_AUTH = os.path.join(os.environ.get("CODEX_HOME", os.path.join(HOME, ".codex")), "auth.json")
 PROJECTS = os.environ.get("USAGE_CLAUDE_PROJECTS", os.path.join(HOME, ".claude/projects"))
 
@@ -39,6 +47,7 @@ CLAUDE_URL = "https://api.anthropic.com/api/oauth/usage"
 CODEX_URL = "https://chatgpt.com/backend-api/wham/usage"
 DEEPSEEK_URL = "https://api.deepseek.com/user/balance"
 WEEK_MIN_SECONDS = 6 * 86400
+WEEK_MAX_SECONDS = 8 * 86400
 TIMEOUT = 15
 USER_AGENT = "home-usage-collector"
 LABELS = {"claude": "Claude 订阅 · 周额度", "codex": "Codex · 周额度", "deepseek": "DeepSeek · 余额"}
@@ -158,19 +167,25 @@ def _row(cid, kind, now, status, note, used_pct=None, resets_at=None, balance=No
 
 # ---------- 三家 ----------
 
-def keychain_read(service=CLAUDE_KEYCHAIN_SERVICE):
-    """运行时读 macOS 钥匙串（只读）；读不到返回 None。"""
+def keychain_read(service=CLAUDE_KEYCHAIN_SERVICE, account=None, run=subprocess.run):
+    """运行时读 macOS 钥匙串（只读）；读不到返回 None。必须带 -a：同 service 下还有一条僵死条目。"""
     try:
-        p = subprocess.run(["security", "find-generic-password", "-s", service, "-w"],
-                           capture_output=True, text=True, timeout=10)
+        p = run(["security", "find-generic-password", "-s", service, "-a", account or CLAUDE_KEYCHAIN_ACCOUNT, "-w"],
+                capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return None
     return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else None
 
 
-def claude_token(creds_path=CLAUDE_CREDS, keychain=keychain_read):
-    """→ (token, 找过的位置列表)。"""
-    tried = []
+def _expired(oauth, now):
+    """expiresAt（毫秒）已过 → True；没有这个字段按未过期处理。"""
+    exp = oauth.get("expiresAt")
+    return isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp / 1000 <= now.timestamp()
+
+
+def claude_token(creds_path=CLAUDE_CREDS, keychain=keychain_read, now=None):
+    """→ (token, 找过的位置列表, 是否只找到过期令牌)。"""
+    tried, saw_expired = [], False
     for where, raw in (("credentials 文件", lambda: _read_json(creds_path)),
                        ("钥匙串", lambda: json.loads(keychain() or "null"))):
         tried.append(where)
@@ -178,17 +193,25 @@ def claude_token(creds_path=CLAUDE_CREDS, keychain=keychain_read):
             j = raw()
         except ValueError:
             j = None
-        tok = ((j or {}).get("claudeAiOauth") or {}).get("accessToken") if isinstance(j, dict) else None
+        o = (j or {}).get("claudeAiOauth") if isinstance(j, dict) else None
+        o = o if isinstance(o, dict) else {}
+        tok = o.get("accessToken")
         if isinstance(tok, str) and tok:
-            return tok, tried
-    return None, tried
+            if now is not None and _expired(o, now):
+                saw_expired = True
+                continue
+            return tok, tried, False
+    return None, tried, saw_expired
 
 
 def claude_row(now, fetch=http_get_json, creds_path=CLAUDE_CREDS, keychain=keychain_read):
     secrets = []
     try:
-        tok, tried = claude_token(creds_path, keychain)
+        tok, tried, saw_expired = claude_token(creds_path, keychain, now)
         if not tok:
+            if saw_expired:
+                return _row("claude", "weekly_pct", now, "unavailable",
+                            "令牌已过期（只读不刷新，等 Claude Code 下次运行时刷新）：" + "、".join(tried))
             return _row("claude", "weekly_pct", now, "unavailable", "没找到凭据：" + "、".join(tried))
         secrets.append(tok)
         j = fetch(CLAUDE_URL, {"Authorization": f"Bearer {tok}", "anthropic-beta": "oauth-2025-04-20"})
@@ -217,21 +240,38 @@ def codex_row(now, fetch=http_get_json, auth_path=CODEX_AUTH):
             headers["ChatGPT-Account-Id"] = acct
         r = fetch(CODEX_URL, headers)
         rl = (r or {}).get("rate_limit") if isinstance(r, dict) else None
-        wins = [w for w in (rl.values() if isinstance(rl, dict) else [])
-                if isinstance(w, dict) and isinstance(w.get("limit_window_seconds"), (int, float))
-                and w["limit_window_seconds"] >= WEEK_MIN_SECONDS and w.get("used_percent") is not None]
+        all_wins = [w for w in (rl.values() if isinstance(rl, dict) else [])
+                    if isinstance(w, dict) and isinstance(w.get("limit_window_seconds"), (int, float))
+                    and not isinstance(w["limit_window_seconds"], bool)]
+        wins = [w for w in all_wins if WEEK_MIN_SECONDS <= w["limit_window_seconds"] <= WEEK_MAX_SECONDS
+                and w.get("used_percent") is not None]
         if not wins:
-            return _row("codex", "weekly_pct", now, "unavailable", "响应里没有 ≥6 天的窗口")
-        w = min(wins, key=lambda x: x["limit_window_seconds"])
+            lens = sorted({_window_len(w["limit_window_seconds"]) for w in all_wins})
+            return _row("codex", "weekly_pct", now, "unavailable",
+                        "没有周窗口" + (f"（只有 {'、'.join(lens)}的窗口）" if lens else ""))
+        w = min(wins, key=lambda x: abs(x["limit_window_seconds"] - 7 * 86400))
         return _row("codex", "weekly_pct", now, "ok", None, used_pct=round(float(w["used_percent"]), 1),
                     resets_at=_iso(w.get("reset_at")))
     except Exception as e:  # noqa: BLE001
         return _row("codex", "weekly_pct", now, "error", scrub(_err_note(e), secrets))
 
 
+def _window_len(secs):
+    """窗口秒数 → 「5 小时」「30 天」这类说明。"""
+    if secs >= 86400 and secs % 86400 == 0:
+        return f"{int(secs // 86400)} 天"
+    if secs >= 3600 and secs % 3600 == 0:
+        return f"{int(secs // 3600)} 小时"
+    return f"{int(secs)} 秒"
+
+
 def _find_deepseek_key(obj):
-    """配置 JSON 里找 deepseek 段下的 apiKey / api_key / key。"""
+    """配置 JSON 里找 deepseek 段下的 apiKey / api_key / key，或 name=deepseek 的 provider 的 key。"""
     if isinstance(obj, dict):
+        if "deepseek" in str(obj.get("name", "")).lower():
+            for kk in ("api_key", "apiKey", "key"):
+                if isinstance(obj.get(kk), str) and obj[kk]:
+                    return obj[kk]
         for k, v in obj.items():
             if "deepseek" in str(k).lower() and isinstance(v, dict):
                 for kk in ("apiKey", "api_key", "key"):
@@ -256,10 +296,30 @@ def deepseek_key(paths, env=None):
         return env["DEEPSEEK_API_KEY"], tried
     for p in paths or []:
         tried.append(str(p))
-        k = _find_deepseek_key(_read_json(p))
+        k = _read_env_key(p, "DEEPSEEK_API_KEY") if str(p).endswith(".env") else _find_deepseek_key(_read_json(p))
         if k:
             return k, tried
     return None, tried
+
+
+def _read_env_key(path, name):
+    """KEY=VALUE 文件里读一个变量（允许 export 前缀和成对引号）；没有或为空返回 None。"""
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in lines:
+        s = line.strip()
+        if s.startswith("export "):
+            s = s[7:].lstrip()
+        k, sep, v = s.partition("=")
+        if sep and k.strip() == name:
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+                v = v[1:-1]
+            return v or None
+    return None
 
 
 def deepseek_row(now, cfg, fetch=http_get_json, env=None):
