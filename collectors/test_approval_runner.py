@@ -9,6 +9,7 @@ import glob
 import json
 import os
 import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -367,6 +368,75 @@ class TestP0_2_Sandbox(Base):
         R.run_once(self.cfg, self.d)
         self.assertEqual(self.jobs()[a["key"]]["state"], "blocked")
         self.assertEqual([c for c in self.d.creates if "--complex" in c], [])  # 没派执行 worker（只有读物折）
+
+
+class TestBillingPlanExplicit(Base):
+    """hd.py 不传 --billing 默认走 api（Console key 进沙箱、吃 $200 额度）；两处 create 都必须显式 --billing plan。"""
+
+    def assert_plan(self, args):
+        self.assertEqual(args.count("--billing"), 1, args)
+        self.assertEqual(args[args.index("--billing") + 1], "plan", args)
+
+    def real_hd_command(self, args):
+        """用真 hd.py（临时台账）对同一组 create 参数生成派工命令；cwd/add-dir 换成临时目录，不启动 claude。"""
+        work = os.path.join(self.tmp, "hdwork")
+        os.makedirs(work, exist_ok=True)
+        a = list(args)
+        for flag in ("--cwd", "--add-dir"):
+            for i, x in enumerate(a):
+                if x == flag:
+                    a[i + 1] = work
+        r = subprocess.run([sys.executable, R.HD, "--ledger", os.path.join(self.tmp, "hd-ledger.json"), *a],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_worker_create_passes_billing_plan(self):
+        self.start()
+        execs = [c for c in self.d.creates if "--complex" in c]
+        self.assertTrue(execs)
+        for c in self.d.creates:
+            self.assert_plan(c)
+        for cmd in self.d.launches:
+            self.assertNotIn("billing_fallback.sh", cmd)
+            self.assertNotIn("api.env", cmd)
+
+    def test_hd_sandboxed_passes_billing_plan(self):
+        seen = []
+
+        class Stop(Exception):
+            pass
+
+        class D:
+            def hd(self, args):
+                seen.append(args)
+                raise Stop
+
+        with self.assertRaises(Stop):
+            R.hd_sandboxed(D(), "tk_bill_1", "q", "ctx", "/nonexistent/settings.json", ["Bash(git status:*)"],
+                           {"cwd": self.tmp})
+        self.assert_plan(seen[0])
+
+    @unittest.skipUnless(os.path.isfile(R.HD), "hermes-dispatch/hd.py 不在本机")
+    def test_real_hd_command_has_no_api_billing(self):
+        self.start()
+        seen = []
+
+        class D:
+            def hd(self, args):
+                seen.append(args)
+                return 1, "", "FIXTURE stop"
+
+        with self.assertRaises(R.StepError):
+            R.hd_sandboxed(D(), "tk_bill_2", "q", "ctx", "/nonexistent/settings.json", [], {"cwd": self.tmp})
+        for i, args in enumerate([c for c in self.d.creates if "--complex" in c] + seen):
+            args = list(args)
+            args[args.index("--task-id") + 1] = f"tk_bill_real_{i}"
+            out = self.real_hd_command(args)
+            self.assertEqual((out["task"]["billing"], out["task"]["billing_source"]), ("plan", "explicit"))
+            cmd = out["dispatch"]["command"]
+            self.assertNotIn("billing_fallback.sh", cmd)
+            self.assertNotIn("api.env", cmd)
 
 
 # ---------- 沙箱自检（每天第一次；FAIL 当天不派工） ----------
